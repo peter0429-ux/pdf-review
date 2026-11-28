@@ -16,12 +16,15 @@ from typing import Optional
 from core.cards import AnalysisDocument, Card
 
 from . import anim, theme
-from .widgets import Chip, IndexBadge, ScrollArea, bind_recursive
+from .widgets import Chip, IndexBadge, RoundSurface, ScrollArea, bind_recursive
 
 #: 卡片入场动画的位移量（设计像素）。太大像在「弹」，太小看不出来。
 _ENTER_OFFSET = 18
 #: 相邻两张卡的入场间隔。整列一起冒出来会显得很吵。
 _ENTER_STAGGER_MS = 35
+#: 正文相对题面再往右缩进多少。题面从序号徽章右边起排，正文要是从卡片
+#: 内边距起排，一张卡里就有两条左基准，读起来像两段互不相干的内容。
+_BODY_INDENT = 34
 
 
 class CardPreview(tk.Frame):
@@ -153,7 +156,7 @@ class CardPreview(tk.Frame):
             return
         spacer.configure(height=max(0, height))
 
-    def _bind_card_hover(self, box: tk.Frame) -> None:
+    def _bind_card_hover(self, box: RoundSurface) -> None:
         """鼠标移到卡片上时边框由淡灰渐变成浅蓝。
 
         预览是只读的，这个高亮不是「可以点」的暗示，只是让人看清自己在
@@ -165,19 +168,21 @@ class CardPreview(tk.Frame):
         state = {"hover": False}
 
         def animate_to(target: str) -> None:
-            start = box.cget("highlightbackground")
+            start = box.border_color
             if start == target:
                 return
             if anim.reduce_motion():
-                box.configure(highlightbackground=target)
+                box.set_colors(border=target)
                 return
 
             def frame(t: float) -> None:
                 if not box.winfo_exists():
                     return
-                box.configure(highlightbackground=anim.lerp_color(start, target, t))
+                box.set_colors(border=anim.lerp_color(start, target, t))
 
-            anim.animate(box, 130, frame, on_done=lambda: box.configure(highlightbackground=target))
+            anim.animate(
+                box, 130, frame, on_done=lambda: box.set_colors(border=target)
+            )
 
         def on_enter(_event: tk.Event) -> None:
             if state["hover"]:
@@ -210,9 +215,9 @@ class CardPreview(tk.Frame):
     def _render_card(self, index: int, card: Card) -> None:
         """一张卡片：圆角底 + 序号徽章 + 题面 + 元信息胶囊 + 答案 + 补充说明。
 
-        用 Canvas 画圆角底再往里塞控件是行不通的（控件会盖住画布），所以
-        这里用「外层 Frame 当 1px 边距、内层 Frame 当底色」的土办法模拟
-        圆角卡片：视觉上是一个带细边框的白块，配合浅灰底色足够像一张卡。
+        圆角底由 `RoundSurface` 画：画布上一个圆角多边形，内容放在它的
+        `.inner` 里。早先是「外层 Frame 当 1px 边距、内层 Frame 当底色」
+        的土办法，四个角只能是直角。
         """
         # 入场动画用的占位块：先按满高摆着（卡片被推下去），动画过程中压到 0
         spacer = tk.Frame(
@@ -224,11 +229,16 @@ class CardPreview(tk.Frame):
         outer.pack(fill="x", padx=theme.px(theme.PAD_L), pady=(0, theme.px(10)))
 
         card_bg = theme.SURFACE_ALT
-        box = tk.Frame(
+        box = RoundSurface(
             outer,
+            radius=theme.px(theme.RADIUS_M),
             background=card_bg,
-            highlightbackground=theme.BORDER,
-            highlightthickness=max(1, theme.px(1)),
+            border=theme.BORDER,
+            border_width=1,
+            # 卡片高度由内容决定：里面有几个 Chip、有没有补充说明，
+            # 高度都不一样。
+            autosize=True,
+            parent_background=theme.SURFACE,
         )
         box.pack(fill="x")
 
@@ -237,7 +247,10 @@ class CardPreview(tk.Frame):
         # 眼睛容易串行。
         self._bind_card_hover(box)
 
-        top = tk.Frame(box, background=card_bg)
+        # 圆角内部要留出一点边距，否则文字会顶到圆角的弧线上。
+        inner = box.inner
+
+        top = tk.Frame(inner, background=card_bg)
         top.pack(fill="x", padx=theme.px(14), pady=(theme.px(12), 0))
 
         IndexBadge(top, index, self._fonts["small"], parent_background=card_bg).pack(
@@ -280,7 +293,9 @@ class CardPreview(tk.Frame):
                 parent_background=card_bg,
             ).pack(side="left", padx=(0, theme.px(5)))
 
-        for tag in card.tags[:5]:
+        # `Card.tags` 是 Optional：从 JSON 读进来时没写 tags 就是 None，
+        # 直接切片会炸。少标签的卡片很常见（模型没给就不写这个键）。
+        for tag in (card.tags or [])[:5]:
             Chip(
                 chips_row,
                 tag,
@@ -291,33 +306,42 @@ class CardPreview(tk.Frame):
             ).pack(side="left", padx=(0, theme.px(5)))
 
         answer = tk.Label(
-            box,
+            inner,
             text=card.answer,
             background=card_bg,
             foreground=theme.TEXT_SOFT,
             font=self._fonts["body"],
-            wraplength=self._wrap,
+            wraplength=self._wrap - theme.px(_BODY_INDENT),
             justify="left",
             anchor="w",
         )
-        answer.pack(fill="x", padx=theme.px(14), pady=(theme.px(9), 0))
+        answer.pack(
+            fill="x", padx=(theme.px(14 + _BODY_INDENT), theme.px(14)), pady=(theme.px(9), 0)
+        )
+        answer._wrap_delta = theme.px(_BODY_INDENT)  # type: ignore[attr-defined]
 
         if card.detail:
-            tk.Frame(box, background=theme.BORDER, height=max(1, theme.px(1))).pack(
+            tk.Frame(inner, background=theme.BORDER, height=max(1, theme.px(1))).pack(
                 fill="x", padx=theme.px(14), pady=(theme.px(9), 0)
             )
-            tk.Label(
-                box,
+            detail = tk.Label(
+                inner,
                 text=card.detail,
                 background=card_bg,
                 foreground=theme.MUTED,
                 font=self._fonts["small"],
-                wraplength=self._wrap,
+                wraplength=self._wrap - theme.px(_BODY_INDENT),
                 justify="left",
                 anchor="w",
-            ).pack(fill="x", padx=theme.px(14), pady=(theme.px(7), 0))
+            )
+            detail.pack(
+                fill="x",
+                padx=(theme.px(14 + _BODY_INDENT), theme.px(14)),
+                pady=(theme.px(7), 0),
+            )
+            detail._wrap_delta = theme.px(_BODY_INDENT)  # type: ignore[attr-defined]
 
-        tk.Frame(box, background=card_bg, height=theme.px(12)).pack(fill="x")
+        tk.Frame(inner, background=card_bg, height=theme.px(12)).pack(fill="x")
 
         self._pending.append((spacer, index))
 
@@ -336,11 +360,15 @@ class CardPreview(tk.Frame):
         Tk 的 Label 不会因为父容器变宽就重算换行，只能改 wraplength 再让
         几何管理器重算。逐层找一遍比给每个 Label 存引用简单，一屏也就
         十几个卡片。
+
+        正文比题面多缩进一截（`_BODY_INDENT`），换行宽度要跟着减掉那么多，
+        否则正文会伸到题面右边之外。差值存在 Label 的 `_wrap_delta` 上。
         """
         def walk(widget: tk.Misc) -> None:
             for child in widget.winfo_children():
                 if isinstance(child, tk.Label):
-                    child.configure(wraplength=self._wrap)
+                    delta = getattr(child, "_wrap_delta", 0)
+                    child.configure(wraplength=max(theme.px(120), self._wrap - delta))
                 walk(child)
 
         walk(self._scroll.inner)

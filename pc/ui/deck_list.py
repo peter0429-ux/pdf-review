@@ -2,7 +2,7 @@
 
 用自绘的行而不是 `ttk.Treeview`：Treeview 的行高、选中色、字体都能改，
 但选中时那整条蓝色（`vista` 主题下还会带上系统高亮）跟这套配色冲突，
-而且它不支持「左边一条竖线表示选中」这种标记。一屏最多几十个牌组，
+而且它不支持「整行做成一块圆角高亮」这种画法。一屏最多几十个牌组，
 逐个画 Frame 的开销可以忽略。
 
 所有尺寸都是设计像素，落笔前过 `theme.px()`。
@@ -18,14 +18,19 @@ from typing import Callable, Optional
 from core.project import DeckEntry
 
 from . import anim, theme
-from .widgets import ScrollArea, bind_recursive
+from .widgets import RoundSurface, ScrollArea, bind_recursive
 
 #: 相邻两行淡入的间隔。全列一起冒出来会显得很吵。
 _ROW_STAGGER_MS = 26
 
 
-class DeckRow(tk.Frame):
-    """一行：选中竖条 + 标题 + 「N 张 · 时间」。"""
+class DeckRow(RoundSurface):
+    """一行：标题 + 「N 张 · 时间」。选中/悬停时整行圆角高亮。
+
+    早先这里是「直角 Frame + 左边一条 3px 竖线」表示选中，整块方方正正
+    地压在白色面板上。改成圆角块之后，选中不再是竖线加底色，而是这一行
+    自己变成一块浅蓝的圆角块——竖线在圆角里会露出一个尖角，所以去掉了。
+    """
 
     def __init__(
         self,
@@ -36,32 +41,33 @@ class DeckRow(tk.Frame):
         on_double_click: Callable[[], None],
     ) -> None:
         super().__init__(
-            master, background=theme.SURFACE, height=theme.px(theme.ROW_HEIGHT)
+            master,
+            radius=theme.px(theme.RADIUS_S),
+            background=theme.SURFACE,
+            # 边框平时与底色同色，等于看不见；选中时才显出来。
+            border=theme.SURFACE,
+            border_width=1,
+            autosize=False,
+            parent_background=theme.SURFACE,
         )
-        self.pack_propagate(False)
+        # 行高固定。`autosize=False` 时画布高度就是这里的请求高度，行不会
+        # 因为标题换行而忽高忽低。
+        self.canvas.configure(height=theme.px(theme.ROW_HEIGHT))
 
         self._entry = entry
         self._on_click = on_click
         self._on_double_click = on_double_click
         self._selected = False
         self._hover = False
-        #: 当前背景色（动画过程中的中间值）。选中/悬停前先用它画，
+        #: 当前底色（动画过程中的中间值）。选中/悬停前先用它画，
         #: 动画再把它推过去。
-        self._background = theme.SURFACE
+        self._fill_now = theme.SURFACE
 
-        # 选中标记：左边一条竖线。没选中时也占位（画成底色），
-        # 这样切换时文字不会左右挪一下。
-        self._marker = tk.Frame(
-            self, width=theme.px(3), background=theme.SURFACE
-        )
-        self._marker.pack(side="left", fill="y")
-
-        body = tk.Frame(self, background=theme.SURFACE)
+        body = tk.Frame(self.inner, background=theme.SURFACE)
         body.pack(
-            side="left",
             fill="both",
             expand=True,
-            padx=(theme.px(10), theme.px(12)),
+            padx=(theme.px(12), theme.px(12)),
             pady=theme.px(5),
         )
         self._body = body
@@ -108,12 +114,15 @@ class DeckRow(tk.Frame):
     def fade_in(self, delay_ms: int) -> None:
         """从「比底色略深」过渡到当前该有的颜色。
 
-        用背景色模拟淡入：Tk 的 Frame 不支持 alpha，而在这么小的一块上
+        用底色模拟淡入：Tk 的 Frame 不支持 alpha，而在这么小的一块上
         贴一层半透明遮罩又太贵。浅灰到本色之间过一下，观感上就是「落下」。
+
+        目标色必须每帧现读 `_target()`，不能在开头存一份：`set_entries`
+        先排好淡入、再调 `select`，等这里真正跑起来时选中态已经变了，
+        存下来的旧目标会把刚点亮的那一行又涂回白底。
         """
         if anim.reduce_motion():
             return
-        target, marker = self._target()
         start = theme.BORDER
 
         def begin() -> None:
@@ -121,15 +130,20 @@ class DeckRow(tk.Frame):
                 return
 
             def frame(t: float) -> None:
-                self._apply(anim.lerp_color(start, target, t), marker)
+                target, border = self._target()
+                self._apply(
+                    anim.lerp_color(start, target, t),
+                    anim.lerp_color(theme.SURFACE, border, t),
+                )
 
             def done() -> None:
-                # 别忘了同步 `_background`：之后的悬停/选中动画是从它
+                # 别忘了同步 `_fill_now`：之后的悬停/选中动画是从它
                 # 出发插值的，不同步的话下一次过渡会从旧的灰色跳一下。
-                self._background = target
-                self._apply(target, marker)
+                target, border = self._target()
+                self._fill_now = target
+                self._apply(target, border)
 
-            self._apply(start, marker)
+            self._apply(start, theme.SURFACE)
             anim.animate(self, 180, frame, on_done=done)
 
         self.after(delay_ms, begin)
@@ -142,7 +156,7 @@ class DeckRow(tk.Frame):
         return f"{entry.card_count} 张  ·  {stamp}"
 
     def _target(self) -> tuple[str, str]:
-        """当前状态该有的 (背景色, 竖条色)。"""
+        """当前状态该有的 (底色, 边框色)。"""
         if self._selected:
             return theme.SELECTED, theme.ACCENT
         if self._hover:
@@ -150,27 +164,32 @@ class DeckRow(tk.Frame):
         return theme.SURFACE, theme.SURFACE
 
     def _repaint(self) -> None:
-        target, marker = self._target()
-        if target == self._background or anim.reduce_motion():
-            self._background = target
-            self._apply(target, marker)
+        target, border = self._target()
+        if target == self._fill_now or anim.reduce_motion():
+            self._fill_now = target
+            self._apply(target, border)
             return
 
-        start = self._background
+        start = self._fill_now
+        start_border = self._border
 
         def frame(t: float) -> None:
-            self._apply(anim.lerp_color(start, target, t), marker)
+            self._apply(
+                anim.lerp_color(start, target, t),
+                anim.lerp_color(start_border, border, t),
+            )
 
         def done() -> None:
-            self._background = target
-            self._apply(target, marker)
+            self._fill_now = target
+            self._apply(target, border)
 
         anim.animate(self, 110, frame, on_done=done)
 
-    def _apply(self, background: str, marker: str) -> None:
-        for widget in (self, self._body, self._title_label, self._meta_label):
+    def _apply(self, background: str, border: str) -> None:
+        # 圆角块本身：底色铺在画布上，边框只在选中时才看得见。
+        self.set_colors(background=background, border=border)
+        for widget in (self._body, self._title_label, self._meta_label):
             widget.configure(background=background)
-        self._marker.configure(background=marker)
         self._title_label.configure(
             foreground=theme.ACCENT_DARK if self._selected else theme.TEXT
         )
@@ -259,7 +278,8 @@ class DeckList(tk.Frame):
                 on_click=lambda k=key: self._click(k),
                 on_double_click=lambda k=key: self._double(k),
             )
-            row.pack(fill="x")
+            # 圆角块之间要留缝，否则相邻两行的高亮会连成一片。
+            row.pack(fill="x", padx=theme.px(6), pady=theme.px(2))
             self._rows[key] = row
 
         self._fade_in_rows()

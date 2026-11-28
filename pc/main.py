@@ -101,6 +101,46 @@ def selftest(report_path: Path) -> int:
     except Exception:  # noqa: BLE001
         record("跑通导出链路", False, traceback.format_exc()[-800:])
 
+    # 桌面复习卡的轮换数学。打包后不会缺模块，但这段逻辑一旦被「顺手优化」
+    # 改坏，界面上只是卡片顺序悄悄错位，用户与我们都未必看得出来，所以放进
+    # 自检里钉一下。
+    try:
+        from core import rotation
+
+        cards = [
+            rotation.RotationCard(id=f"c{i}", deck_title="自检", question=f"问 {i}", answer=f"答 {i}")
+            for i in range(6)
+        ]
+        pool = rotation.RotationPool(cards=cards, order_salt="selftest", cards_per_slot=2)
+        interval = rotation.interval_seconds(pool)
+        first = rotation.slot_at(rotation.DEFAULT_EPOCH, pool)
+        again = rotation.slot_at(rotation.DEFAULT_EPOCH, pool)
+        same = first is not None and again is not None and [c.id for c in first.cards] == [
+            c.id for c in again.cards
+        ]
+        record(
+            "轮换数学能算出同一张卡",
+            interval == 3 * 3600 and same and len(first.cards) == 2,
+            f"间隔 {interval:.0f} 秒，首轮 {[c.id for c in first.cards] if first else None}",
+        )
+    except Exception:  # noqa: BLE001
+        record("轮换数学能算出同一张卡", False, traceback.format_exc()[-800:])
+
+    # 卡片 id 由题面派生：同一道题永远同一个 id，重新生成牌组时收藏才不会丢。
+    try:
+        from core import desktop_state
+
+        first_id = desktop_state.stable_card_id("什么是菲涅尔区？")
+        second_id = desktop_state.stable_card_id("什么是菲涅尔区？")
+        other_id = desktop_state.stable_card_id("什么是惠更斯原理？")
+        record(
+            "卡片 id 由题面稳定派生",
+            first_id == second_id and first_id != other_id and len(first_id) == 36,
+            first_id,
+        )
+    except Exception:  # noqa: BLE001
+        record("卡片 id 由题面稳定派生", False, traceback.format_exc()[-800:])
+
     try:
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(

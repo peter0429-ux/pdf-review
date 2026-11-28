@@ -39,6 +39,50 @@ iOS 版分析一份 PDF 要花几分钟，而且必须一直开着 App。文档�
 4. 分析完在列表里选中它，点「导出给 iPhone」
 5. 把导出的 `.pdfreview.json` 传到手机（微信/邮件/iCloud 都行），在 App 里点「导入」
 
+卡片张数不按「每块固定几张」来，而是由内容里有多少个知识点决定：内容密就出得多，
+稀疏就出得少。设置里的「每块卡片上限」只是护栏，防着一块内容异常长时一次要几百张。
+所以同一份文件跑两次，张数会有些出入。
+
+## 桌面复习卡
+
+设置里勾上「在桌面上显示复习卡」，桌面上会常驻一张无边框小卡片，到点自动换下一张。
+
+- **拖动**：按住卡片任意位置拖。位置记在 `%APPDATA%\PdfReviewPC\desktop-window.json`，
+  下次启动摆回原处；如果那块显示器已经拔了，会自动回到主屏右下角。
+- **看答案**：默认只显示题面，点一下卡片展开答案，再点一下收起。
+- **右键菜单**：换一张 / 重新读取卡片 / 打开主窗口 / 退出。
+- **关主窗口不会关掉卡片**：主窗只是藏起来，卡片还留在桌面上继续轮换。
+  要真的退出，从卡片右键菜单点「退出」——那是唯一的出口，所以别把这个菜单项
+  当成可有可无的东西。
+- **不抢焦点**：卡片换下一张、被拖动，都不会把光标从你正在打字的地方抢走。
+
+## 界面
+
+面板、列表行、卡片、输入框、按钮的圆角统一由 `pc/ui/theme.py` 的五级标度
+（`RADIUS_XS` 4 / `RADIUS_S` 10 / `RADIUS_M` 14 / `RADIUS_L` 20 / `RADIUS_XL` 26，
+再乘 DPI 缩放）决定，不要在新控件里写死数字，否则同一屏里会出现好几种圆角。
+
+三处需要留意的实现细节：
+
+- **圆角是画出来的，不是裁剪出来的**。`widgets.RoundSurface` 在 Canvas 上画一个
+  圆角多边形，内容装在它的 `.inner` 里。Tk 不裁剪子控件，所以内层必须比外框
+  再往里缩 `半径 × (1 − 1/√2)`，否则矩形内容的方角会把圆角盖住——看上去还是
+  直角，而且截图对比才看得出来。
+- **描边要让开半个像素**。描边以路径为中心向两侧各扩 `width / 2`，路径要是压在
+  画布最后一行像素的边界上，外侧那一半被裁掉，四条边里只有上边完整、下边成了
+  一条虚线。
+- **复选框是自绘的**。clam 主题的 `Checkbutton.indicator` 在 Windows 上画的是
+  「×」而不是对勾，`vista` 主题又把外观锁死，所以 `widgets.Checkbox` 用 Canvas
+  画圆角方框加对勾。
+
+窗口开关都有动画：关闭时下沉 14px 并淡出 140ms，打开时从上方 8px 浮上来并淡入。
+系统里关掉「显示动画」时（`anim.reduce_motion()`）全部瞬时完成。
+
+轮换节奏与 iOS 小组件同一套算法（`pc/core/rotation.py` 是 `Shared/Core/RotationScheduler.swift`
+的逐位移植）：固定起点 `2026-01-01T00:00:00Z`、按间隔切槽位、卡片顺序由确定性洗牌决定。
+两边用同样的牌组和设置，算出来的顺序一致。这个数学有 72 项向量测试
+（`pc/scripts/rotation_vectors.py`），`--selftest` 里也钉了两条。
+
 ## API Key 存在哪
 
 `%APPDATA%\PdfReviewPC\settings.json`，Key 那一项用 Windows 的 DPAPI 加密。
@@ -97,8 +141,8 @@ failed to open target file! fopen: Permission denied
 PdfReview.exe --selftest 报告.json
 ```
 
-它不联网，只做四件事：把八个依赖各 import 一次、读 schema、跑一遍切块、
-写一份 `.pdfreview.json` 到临时目录。哪一项缺东西会写在报告里。
+它不联网，只做六件事：把八个依赖各 import 一次、读 schema、跑一遍切块、
+写一份 `.pdfreview.json` 到临时目录、验一次轮换数学、验一次卡片 id 派生。
 
 用户报「导不出 Excel」时让他跑这个，比来回猜快得多。
 
@@ -119,15 +163,19 @@ pc/
     ai.py              OpenAI 兼容接口
     analyzer.py        串起整条链路
     export.py          导出（双重校验）
+    rotation.py        轮换数学（Swift 版的逐位移植）
+    desktop_state.py   桌面卡的池子与窗口位置
   ui/
     theme.py           配色、字体、间距
     worker.py          后台线程 + 队列，界面不卡
     preview.py         右侧卡片预览
     settings_dialog.py 设置窗口
     analyze_dialog.py  新建牌组窗口
+    desktop_window.py  桌面复习卡窗口
     main_window.py     主窗口
   scripts/
     make_samples.py    生成七种示例文件
+    rotation_vectors.py 轮换数学的向量测试
     build.py           打包 + 压 zip
 ```
 

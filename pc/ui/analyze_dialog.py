@@ -11,7 +11,7 @@ from __future__ import annotations
 import tkinter as tk
 import tkinter.font as tkfont
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox
 from typing import Optional
 
 from core import ai, analyzer, limits
@@ -20,7 +20,7 @@ from core.extract import SUPPORTED_SUFFIXES, ExtractError, Extraction, extract
 from core.project import DeckMeta, DeckStore
 
 from . import anim, theme
-from .widgets import Divider, RoundedButton, Spinner
+from .widgets import Divider, ProgressBar, RoundedButton, RoundedEntry, Spinner
 from .worker import Worker
 
 #: 文件对话框的过滤器。写在一处，将来加格式改这里。
@@ -102,7 +102,7 @@ class AnalyzeDialog(tk.Toplevel):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Escape>", lambda _e: self._on_close())
 
-        self.after(10, lambda: anim.fade_in_window(self))
+        self.after(10, lambda: anim.slide_fade_in(self))
 
     # -- 构建 ------------------------------------------------------------
 
@@ -119,9 +119,14 @@ class AnalyzeDialog(tk.Toplevel):
         _Section(body, self._fonts, "1", "选一份文件")
         picker = tk.Frame(body, background=theme.SURFACE)
         picker.pack(fill="x", pady=(theme.px(theme.PAD_S), 0))
-        ttk.Entry(picker, textvariable=self._path_text, state="readonly").pack(
-            side="left", fill="x", expand=True, ipady=theme.px(4)
+        self._path_entry = RoundedEntry(
+            picker,
+            self._path_text,
+            self._fonts["body"],
+            state="readonly",
+            parent_background=theme.SURFACE,
         )
+        self._path_entry.pack(side="left", fill="x", expand=True)
         self._pick_button = RoundedButton(
             picker,
             text="选文件…",
@@ -158,9 +163,13 @@ class AnalyzeDialog(tk.Toplevel):
         # 2. 牌组名
         tk.Frame(body, background=theme.SURFACE, height=theme.px(theme.PAD_M)).pack(fill="x")
         _Section(body, self._fonts, "2", "起个名字")
-        ttk.Entry(body, textvariable=self._title, font=self._fonts["body"]).pack(
-            fill="x", pady=(theme.px(theme.PAD_S), 0), ipady=theme.px(4)
+        self._title_entry = RoundedEntry(
+            body,
+            self._title,
+            self._fonts["body"],
+            parent_background=theme.SURFACE,
         )
+        self._title_entry.pack(fill="x", pady=(theme.px(theme.PAD_S), 0))
         tk.Label(
             body,
             text=f"留空就用文件名。最多 {limits.TITLE_MAX} 个字。",
@@ -174,13 +183,7 @@ class AnalyzeDialog(tk.Toplevel):
         tk.Frame(body, background=theme.SURFACE, height=theme.px(theme.PAD_M)).pack(fill="x")
         _Section(body, self._fonts, "3", "开始分析")
 
-        self._progress = ttk.Progressbar(
-            body,
-            orient="horizontal",
-            mode="determinate",
-            maximum=1.0,
-            variable=self._progress_value,
-        )
+        self._progress = ProgressBar(body, self._progress_value, background=theme.SURFACE)
         self._progress.pack(fill="x", pady=(theme.px(theme.PAD_S), theme.px(theme.PAD_XS)))
 
         # 进度条第一格还没走完的那段时间（请求模型、等首个 token）看起来像
@@ -299,7 +302,9 @@ class AnalyzeDialog(tk.Toplevel):
             )
             return
 
-        estimate = analyzer.estimate_total_cards(extraction, self._settings.cards_per_chunk)
+        low, high = analyzer.estimate_cards_range(
+            extraction, self._settings.cards_per_chunk
+        )
         chunk_count, _, seconds = analyzer.estimate_workload(
             extraction, self._settings.cards_per_chunk
         )
@@ -309,10 +314,13 @@ class AnalyzeDialog(tk.Toplevel):
         if chunk_count >= 3:
             minutes = max(1, round(seconds / 60))
             duration_hint = f"要请求 {chunk_count} 次，大约 {minutes} 分钟。"
+        # 报区间而不是确数：张数由内容里的知识点数量决定，模型每次数出来的
+        # 会有些出入。写死一个数字等于给了个自己兑现不了的承诺。
+        span = f"{low}" if low == high else f"{low}–{high}"
         self._hint.set(
             f"读到 {extraction.page_count} {extraction.unit_label}、"
             f"约 {extraction.char_count} 字，"
-            f"按每块 {self._settings.cards_per_chunk} 张算，最多约 {estimate} 张卡片。"
+            f"预计能出 {span} 张卡片。"
             + (f"{duration_hint}分析期间请让这个窗口开着。" if duration_hint else "")
         )
 
@@ -440,13 +448,13 @@ class AnalyzeDialog(tk.Toplevel):
         self._cancel_button.set_text("取消")
 
     def _close_with_fade(self) -> None:
-        """淡出后再销毁。先放 grab，否则淡出期间主窗口点不动。"""
+        """边下沉边淡出，然后销毁。先放 grab，否则淡出期间主窗口点不动。"""
         try:
             self.grab_release()
         except Exception:  # noqa: BLE001 - 没 grab 过时会抛
             pass
         self._spinner.stop()
-        anim.fade_out_window(self, self.destroy)
+        anim.slide_fade_out(self, self.destroy)
 
     # -- 关窗 ------------------------------------------------------------
 

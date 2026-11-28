@@ -94,6 +94,21 @@ SMALL_SIZE = 9
 ROW_HEIGHT = 58
 BUTTON_HEIGHT = 34
 
+# -- 圆角 ---------------------------------------------------------------
+# 五级标度，和间距一样是设计像素，落笔前过 `px()`。
+#
+# 集中在这里的理由：早先每个控件各自写 `px(7)`、`px(8)`、`px(10)`，同一个
+# 界面里出现三种圆角，看着像没统一过。有了标度之后，「这是块面板」和
+# 「这是个按钮」各自对应一档，改一处就能整体调。
+#
+# 取值按「看得出圆、但不至于把控件吃成胶囊」来定：面板 L、卡片 M、
+# 列表行与输入框 S、小徽章 XS。
+RADIUS_XS = 4
+RADIUS_S = 10
+RADIUS_M = 14
+RADIUS_L = 20
+RADIUS_XL = 26
+
 
 def load_fonts(root: Any) -> dict[str, tkfont.Font]:
     """按当前系统可用的字体族，挑一套出来。
@@ -170,8 +185,49 @@ def apply_theme(root: Any) -> dict[str, tkfont.Font]:
     )
 
     style.configure("TEntry", padding=px(6), fieldbackground=SURFACE)
+
+    # 圆角输入框里的那个 Entry：外框由 `RoundedEntry` 的圆角底负责，所以
+    # 这里把 Entry 自己的边框、高光、内边距全部清掉。不清的话白底上会浮出
+    # 一圈方形边，圆角就白做了。
+    #
+    # 元素名必须用 clam 自己的 `Entry.field` / `Entry.padding` /
+    # `Entry.textarea`。写成自定义前缀（`Field.TEntry.field` 之类）ttk 不
+    # 报错，但那个元素根本不存在，Entry 会被压成几个像素高。
+    style.layout(
+        "Field.TEntry",
+        [("Entry.field", {"sticky": "nswe", "children": [
+            ("Entry.padding", {"sticky": "nswe", "children": [
+                ("Entry.textarea", {"sticky": "nswe"})
+            ]})
+        ]})],
+    )
+    style.configure(
+        "Field.TEntry",
+        padding=0,
+        borderwidth=0,
+        relief="flat",
+        fieldbackground=SURFACE,
+        background=SURFACE,
+        foreground=TEXT,
+        insertcolor=TEXT,
+    )
+    style.map(
+        "Field.TEntry",
+        fieldbackground=[("readonly", SURFACE), ("disabled", SURFACE_ALT)],
+        foreground=[("readonly", TEXT), ("disabled", MUTED)],
+        bordercolor=[("focus", SURFACE)],
+        lightcolor=[("focus", SURFACE)],
+        darkcolor=[("focus", SURFACE)],
+    )
+
     style.configure("TCombobox", font=fonts["body"], padding=px(4))
     style.configure("TSpinbox", font=fonts["body"], padding=px(4))
+
+    # 复选框不再用 ttk：clam 主题的指示器在 Windows 上画的是「×」而不是
+    # 对勾（`clamTheme.tcl` 只配了 indicatorbackground / indicatormargin，
+    # 没配图形），`vista` 又锁死外观。设置窗口里的三处现在用自绘的
+    # `widgets.Checkbox`，所以这里不再有 `Card.TCheckbutton` 样式。
+
     style.configure(
         "Horizontal.TProgressbar",
         background=ACCENT,

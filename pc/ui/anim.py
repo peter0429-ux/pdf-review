@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 import tkinter as tk
@@ -169,26 +170,7 @@ def stop(widget: tk.Misc) -> None:
 
 def fade_in_window(window: tk.Misc, duration_ms: int = 150) -> None:
     """窗口淡入。Windows 上 Toplevel 与 Tk 都支持 `-alpha`。"""
-    if reduce_motion():
-        return
-    try:
-        window.attributes("-alpha", 0.0)
-    except Exception:  # noqa: BLE001 - 某些窗口管理器不支持
-        return
-
-    def frame(t: float) -> None:
-        try:
-            window.attributes("-alpha", ease_out_quad(t))
-        except Exception:  # noqa: BLE001
-            pass
-
-    def done() -> None:
-        try:
-            window.attributes("-alpha", 1.0)
-        except Exception:  # noqa: BLE001
-            pass
-
-    animate(window, duration_ms, frame, done)
+    slide_fade_in(window, duration=0, duration_ms=duration_ms)
 
 
 def fade_out_window(
@@ -203,6 +185,51 @@ def fade_out_window(
 
     系统关掉动画、或者窗口管理器不支持 alpha 时，直接执行 `on_done`。
     """
+    slide_fade_out(window, on_done, distance=0, duration_ms=duration_ms)
+
+
+# -- 窗口开合 -------------------------------------------------------------
+
+#: 关闭时向下沉的像素。小一点是「放下去」，大一点就成了「掉下去」。
+CLOSE_SLIDE = 14
+#: 打开时从上方浮上来的像素。比关闭小，因为入场动作太大会显得躁。
+OPEN_SLIDE = 8
+CLOSE_MS = 140
+OPEN_MS = 150
+
+
+def _window_origin(window: tk.Misc) -> Optional[tuple[int, int]]:
+    """窗口左上角在屏幕上的位置。
+
+    `winfo_x()` 在窗口还没映射时返回 0，那就退回去解析 `geometry()` 里
+    的 `+x+y`。两样都拿不到就返回 None，调用方退化成「只淡不滑」。
+    """
+    try:
+        if window.winfo_ismapped():
+            return int(window.winfo_x()), int(window.winfo_y())
+    except tk.TclError:
+        return None
+    try:
+        match = re.search(r"\+(-?\d+)\+(-?\d+)\s*$", window.geometry())
+    except tk.TclError:
+        return None
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def slide_fade_out(
+    window: tk.Misc,
+    on_done: Callable[[], None],
+    *,
+    distance: int = CLOSE_SLIDE,
+    duration_ms: int = CLOSE_MS,
+) -> None:
+    """窗口边往下沉边淡出，结束后调用 `on_done`。
+
+    只淡出像「关灯」，加一点下沉才像「把这张纸放下去」。位移和透明度在
+    同一条动画里推进——分成两条会互相取消（`animate` 按控件去重）。
+    """
     if reduce_motion():
         on_done()
         return
@@ -212,14 +239,59 @@ def fade_out_window(
         on_done()
         return
 
+    origin = _window_origin(window)
+
     def frame(t: float) -> None:
+        eased = ease_out_quad(t)
         try:
-            window.attributes("-alpha", 1.0 - ease_out_quad(t))
-        except Exception:  # noqa: BLE001
+            window.attributes("-alpha", 1.0 - eased)
+            if origin is not None and distance:
+                x, y = origin
+                window.geometry(f"+{x}+{int(round(y + distance * eased))}")
+        except tk.TclError:
+            pass
+
+    animate(window, duration_ms, frame, on_done)
+
+
+def slide_fade_in(
+    window: tk.Misc,
+    *,
+    distance: int = OPEN_SLIDE,
+    duration_ms: int = OPEN_MS,
+) -> None:
+    """窗口从上方浮上来并淡入。与 `slide_fade_out` 方向相反。
+
+    必须在窗口已经映射之后调（`after(10, ...)` 那种），否则 `winfo_x/y`
+    还是 0，会从屏幕左上角滑进来。
+    """
+    if reduce_motion():
+        return
+    try:
+        window.attributes("-alpha", 0.0)
+    except Exception:  # noqa: BLE001 - 某些窗口管理器不支持
+        return
+
+    origin = _window_origin(window)
+
+    def frame(t: float) -> None:
+        eased = ease_out_quad(t)
+        try:
+            window.attributes("-alpha", eased)
+            if origin is not None and distance:
+                x, y = origin
+                window.geometry(f"+{x}+{int(round(y - distance * (1.0 - eased)))}")
+        except tk.TclError:
             pass
 
     def done() -> None:
-        on_done()
+        try:
+            window.attributes("-alpha", 1.0)
+            if origin is not None:
+                x, y = origin
+                window.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            pass
 
     animate(window, duration_ms, frame, done)
 

@@ -25,9 +25,10 @@ from core.project import DeckEntry, DeckStore
 from . import anim, dpi, theme
 from .analyze_dialog import AnalyzeDialog
 from .deck_list import DeckList
+from .desktop_window import DesktopCardWindow
 from .preview import CardPreview
 from .settings_dialog import SettingsDialog
-from .widgets import Divider, RoundedButton, round_rect
+from .widgets import Divider, RoundedButton, RoundSurface, round_rect
 
 
 class MainWindow(tk.Frame):
@@ -54,6 +55,13 @@ class MainWindow(tk.Frame):
         # 不弹——那通常意味着调用方已经安排好了，弹窗会打断它（测试里更会直接挂住）。
         self._auto_open_settings = settings is None
         self._current_document: Optional[AnalysisDocument] = None
+
+        # 桌面卡窗。默认不建 —— 用户没打开这个功能时，不该有一个看不见的
+        # Toplevel 在后台跟着跑定时器。
+        self._desktop: Optional[DesktopCardWindow] = None
+        #: 关闭动画正在播。动画期间再点一次关闭按钮会被忽略，否则两条动画
+        #: 会互相取消，窗口可能停在半透明状态。
+        self._closing = False
 
         self._build()
         self.refresh()
@@ -133,7 +141,7 @@ class MainWindow(tk.Frame):
             bd=0,
         )
         mark.pack(side="left", padx=(0, theme.px(9)))
-        round_rect(mark, 0, 0, logo, logo, theme.px(8), fill=theme.ACCENT, outline=theme.ACCENT)
+        round_rect(mark, 0, 0, logo, logo, theme.px(theme.RADIUS_S), fill=theme.ACCENT, outline=theme.ACCENT)
         mark.create_text(logo / 2, logo / 2 + 1, text="R", fill="#FFFFFF", font=self._fonts["body_bold"])
 
         titles = tk.Frame(brand, background=theme.BG)
@@ -242,6 +250,84 @@ class MainWindow(tk.Frame):
 
         anim.animate(self._status, 420, frame, on_done=lambda: self._status.configure(foreground=color))
 
+    # -- 桌面卡窗 --------------------------------------------------------
+
+    def _sync_desktop(self) -> None:
+        """让桌面卡窗跟随当前设置：该建就建、该改就改、该藏就藏。
+
+        每次设置保存、以及启动时都会走这里。窗口只建一次 —— 反复销毁重建
+        会让它闪烁，还会丢掉「拖到哪儿了」的临时状态。
+        """
+        if self._desktop is not None:
+            try:
+                still_alive = self._desktop.winfo_exists()
+            except tk.TclError:
+                still_alive = False
+            if not still_alive:
+                self._desktop = None
+
+        if not self._settings.desktop_enabled:
+            if self._desktop is not None:
+                self._desktop.destroy()
+                self._desktop = None
+            return
+
+        if self._desktop is None:
+            root = self.winfo_toplevel()
+            self._desktop = DesktopCardWindow(
+                root,
+                self._fonts,
+                self._settings,
+                on_quit=root.destroy,
+                on_open_main=self.show_main,
+            )
+        else:
+            self._desktop.apply_settings(self._settings)
+
+    def show_main(self) -> None:
+        """把主窗口叫回前台。桌面卡的右键菜单里有这一项。
+
+        主窗被「关掉」时只是 withdraw，不销毁 —— 销毁的话桌面卡还活着，
+        但 on_quit 之外就再也没有入口把它叫回来了。
+        """
+        root = self.winfo_toplevel()
+        root.deiconify()
+        root.lift()
+        try:
+            root.focus_force()
+        except tk.TclError:
+            pass
+        # 从托盘叫回来时给一个入场：窗口是「忽然出现在屏幕上」的话，用户
+        # 常会以为点错了。deiconify 之后位置才有效，所以要放在最后。
+        anim.slide_fade_in(root)
+
+    def _on_close(self) -> None:
+        """点主窗口的关闭按钮。
+
+        桌面卡开着的时候只藏主窗、不结束进程 —— 这是需求里说定的行为：
+        关了主窗之后卡片还留在桌面上，要退出得从卡片的右键菜单走。
+        卡片没开时就是正常退出。
+
+        两种情况都先播一遍「下沉 + 淡出」。动画期间窗口还活着，用户可能
+        又点一次关闭按钮（或按 Alt+F4），`_closing` 就是挡这个的：第二次
+        进来直接忽略，否则会在一条动画上叠一条，窗口最后停在半透明状态。
+        """
+        if self._closing:
+            return
+        self._closing = True
+
+        root = self.winfo_toplevel()
+        keep_alive = self._desktop is not None and self._settings.desktop_enabled
+
+        def finish() -> None:
+            if keep_alive:
+                root.withdraw()
+                self._closing = False
+            else:
+                root.destroy()
+
+        anim.slide_fade_out(root, finish)
+
     # -- 事件 ------------------------------------------------------------
 
     def _on_select(self, entry: Optional[DeckEntry]) -> None:
@@ -281,6 +367,7 @@ class MainWindow(tk.Frame):
         if dialog.saved:
             self._settings = settings_mod.load_settings()
             self._sync_status(self._list.count)
+            self._sync_desktop()
 
     def _on_export(self) -> None:
         entry = self._list.selected_entry
@@ -344,18 +431,21 @@ class MainWindow(tk.Frame):
         self._refresh_list()
 
 
-def _panel(parent: tk.Misc) -> tk.Frame:
-    """一块白底面板，外面套 1px 边框。
+def _panel(parent: tk.Misc) -> RoundSurface:
+    """一块圆角白底面板。调用方把内容放进取回的 `inner` 里。
 
-    Tk 的 Frame 不能只画一边的边框，所以用「外层 Frame 当边框色、内层
-    Frame 当白底」的两层结构。调用方把内容放进取回的 `inner` 里。
+    早先这里是「外层 Frame 当边框色、内层 Frame 当白底」的两层直角结构；
+    换成 `RoundSurface` 之后外观是圆角，而 `.inner` 这个接口没变，所以
+    列表和预览那边的代码不用动。
     """
-    shell: tk.Frame = tk.Frame(parent, background=theme.BORDER, bd=0, highlightthickness=0)
-    inner = tk.Frame(shell, background=theme.SURFACE, bd=0, highlightthickness=0)
-    edge = max(1, theme.px(1))
-    inner.pack(fill="both", expand=True, padx=edge, pady=edge)
-    shell.inner = inner  # type: ignore[attr-defined]
-    return shell
+    return RoundSurface(
+        parent,
+        radius=theme.px(theme.RADIUS_L),
+        background=theme.SURFACE,
+        border=theme.BORDER,
+        autosize=False,
+        parent_background=theme.BG,
+    )
 
 
 def run() -> None:
@@ -371,7 +461,7 @@ def run() -> None:
     root.geometry(f"{theme.px(1060)}x{theme.px(700)}")
     root.minsize(theme.px(880), theme.px(560))
 
-    MainWindow(root, fonts)
+    window = MainWindow(root, fonts)
 
     root.update_idletasks()
     width = root.winfo_width()
@@ -379,5 +469,10 @@ def run() -> None:
     screen_w = root.winfo_screenwidth()
     screen_h = root.winfo_screenheight()
     root.geometry(f"+{max(0, (screen_w - width) // 2)}+{max(0, (screen_h - height) // 3)}")
+
+    # 关闭按钮走自己的处理：桌面卡开着时要「藏起来」而不是结束进程。
+    root.protocol("WM_DELETE_WINDOW", window._on_close)
+    # 启动时如果上次开着桌面卡，直接把它叫出来。
+    window._sync_desktop()
 
     root.mainloop()

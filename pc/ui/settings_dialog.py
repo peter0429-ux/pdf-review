@@ -1,4 +1,4 @@
-"""设置窗口：接口地址、模型、API Key、每块要几张卡。
+"""设置窗口：接口地址、模型、API Key、每块卡片上限、桌面复习卡。
 
 API Key 落地是 DPAPI 加密的（见 `core/settings.py`），所以这里可以放心
 让用户填真实的 key —— 文件被拷到别的机器上也解不开。
@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import tkinter as tk
 import tkinter.font as tkfont
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 from typing import Optional
 
-from core import ai, settings as settings_mod
+from core import ai, limits, settings as settings_mod
 
 from . import anim, theme
-from .widgets import Divider, RoundedButton
+from .widgets import Checkbox, Divider, RoundedButton, RoundedEntry, ScrollArea, Stepper
 
 
 class _Field:
@@ -47,10 +47,15 @@ class _Field:
             anchor="w",
         ).pack(fill="x", pady=(0, theme.px(4)))
 
-        self.entry = ttk.Entry(self.frame, textvariable=variable, font=fonts["body"])
-        self.entry.pack(fill="x", ipady=theme.px(6))
+        self.entry = RoundedEntry(
+            self.frame,
+            variable,
+            fonts["body"],
+            parent_background=theme.SURFACE,
+        )
+        self.entry.pack(fill="x")
         if secret:
-            self.entry.configure(show="•")
+            self.entry.entry.configure(show="•")
 
         tk.Label(
             self.frame,
@@ -84,6 +89,13 @@ class SettingsDialog(tk.Toplevel):
         self._cards = tk.IntVar(value=current.cards_per_chunk)
         self._status = tk.StringVar(value="")
 
+        # 桌面卡窗（需求 A）
+        self._desktop_enabled = tk.BooleanVar(value=current.desktop_enabled)
+        self._desktop_interval = tk.DoubleVar(value=current.desktop_interval_hours)
+        self._desktop_slots = tk.IntVar(value=current.desktop_cards_per_slot)
+        self._desktop_show_answer = tk.BooleanVar(value=current.desktop_show_answer)
+        self._desktop_on_top = tk.BooleanVar(value=current.desktop_always_on_top)
+
         self._build()
         self._center_on(master)
 
@@ -97,14 +109,21 @@ class SettingsDialog(tk.Toplevel):
         # 打开就把光标放到最需要填的那一格
         target_name = "base" if current.api_key else "key"
         self.after(80, lambda: self._focus(target_name))
-        # 淡入要等窗口已经映射到屏幕上，否则 Tk 可能忽略 -alpha
-        self.after(10, lambda: anim.fade_in_window(self))
+        # 入场要等窗口已经映射到屏幕上，否则 Tk 可能忽略 -alpha，也会拿不到
+        # 窗口位置（从左上角滑进来会很怪）
+        self.after(10, lambda: anim.slide_fade_in(self))
 
     # -- 构建 ------------------------------------------------------------
 
     def _build(self) -> None:
+        # 设置项会长：AI 接口三项 + 每块上限 + 桌面复习卡四项。125% 缩放的
+        # 笔记本上已经顶到 940 物理像素，150% 就会超出 1080p 的可用高度。
+        # 套一层滚动区，两个缩放档都不会出现「保存按钮在屏幕外」。
+        self._scroll = ScrollArea(self, background=theme.SURFACE)
+        self._scroll.pack(fill="both", expand=True)
+
         body = tk.Frame(
-            self,
+            self._scroll.inner,
             background=theme.SURFACE,
             padx=theme.px(theme.PAD_XL),
             pady=theme.px(theme.PAD_L),
@@ -150,46 +169,11 @@ class SettingsDialog(tk.Toplevel):
             "只保存在这台电脑上，用 Windows 账户加密",
             secret=True,
         )
-        self._entries_by_name: dict[str, ttk.Entry] = {
+        self._entries_by_name: dict[str, RoundedEntry] = {
             "base": self._base_field.entry,
             "model": self._model_field.entry,
             "key": self._key_field.entry,
         }
-
-        divider = Divider(body)
-        divider.pack(fill="x", pady=(theme.px(theme.PAD_XS), theme.px(theme.PAD_M)))
-
-        cards_row = tk.Frame(body, background=theme.SURFACE)
-        cards_row.pack(fill="x")
-        tk.Label(
-            cards_row,
-            text="每块卡片数",
-            font=self._fonts["small"],
-            foreground=theme.TEXT_SOFT,
-            background=theme.SURFACE,
-        ).pack(side="left")
-        spin = ttk.Spinbox(cards_row, from_=1, to=12, textvariable=self._cards, width=5)
-        spin.pack(
-            side="left", padx=(theme.px(theme.PAD_S), theme.px(theme.PAD_S))
-        )
-        tk.Label(
-            cards_row,
-            text="6 是个稳妥的默认值",
-            font=self._fonts["small"],
-            foreground=theme.MUTED,
-            background=theme.SURFACE,
-        ).pack(side="left")
-
-        tk.Label(
-            body,
-            text="每份文件会被切成若干块，一块问一次模型。块越大越省调用，但一次要出的卡越多，题目质量会往下掉。",
-            font=self._fonts["small"],
-            foreground=theme.MUTED,
-            background=theme.SURFACE,
-            anchor="w",
-            justify="left",
-            wraplength=theme.px(420),
-        ).pack(fill="x", pady=(theme.px(4), 0))
 
         self._test_button = RoundedButton(
             body,
@@ -199,7 +183,7 @@ class SettingsDialog(tk.Toplevel):
             background=theme.SURFACE,
             command=self._on_test,
         )
-        self._test_button.pack(anchor="w", pady=(theme.px(theme.PAD_L), 0))
+        self._test_button.pack(anchor="w", pady=(theme.px(theme.PAD_M), 0))
 
         tk.Label(
             body,
@@ -212,6 +196,53 @@ class SettingsDialog(tk.Toplevel):
             wraplength=theme.px(440),
         ).pack(fill="x", pady=(theme.px(theme.PAD_S), 0))
 
+        divider = Divider(body)
+        divider.pack(fill="x", pady=(theme.px(theme.PAD_XS), theme.px(theme.PAD_M)))
+
+        cards_row = tk.Frame(body, background=theme.SURFACE)
+        cards_row.pack(fill="x")
+        tk.Label(
+            cards_row,
+            text="每块卡片上限",
+            font=self._fonts["small"],
+            foreground=theme.TEXT_SOFT,
+            background=theme.SURFACE,
+        ).pack(side="left")
+        self._cards_stepper = Stepper(
+            cards_row,
+            value=float(self._cards.get() or 6),
+            minimum=1,
+            maximum=limits.CARDS_PER_CHUNK_MAX,
+            font=self._fonts["body"],
+            background=theme.SURFACE,
+            parent_background=theme.SURFACE,
+            on_change=lambda value: self._cards.set(int(value)),
+        )
+        self._cards_stepper.pack(
+            side="left", padx=(theme.px(theme.PAD_S), theme.px(theme.PAD_S))
+        )
+        tk.Label(
+            cards_row,
+            text=f"{limits.CARDS_PER_CHUNK_MAX} 是上限，实际张数看内容有多少知识点",
+            font=self._fonts["small"],
+            foreground=theme.MUTED,
+            background=theme.SURFACE,
+        ).pack(side="left")
+
+        tk.Label(
+            body,
+            text="每份文件会被切成若干块，一块问一次模型。卡片按知识点出，"
+            "内容密就出得多、内容稀疏就出得少，所以同一份文件跑两次张数会有些出入。",
+            font=self._fonts["small"],
+            foreground=theme.MUTED,
+            background=theme.SURFACE,
+            anchor="w",
+            justify="left",
+            wraplength=theme.px(420),
+        ).pack(fill="x", pady=(theme.px(4), 0))
+
+        self._build_desktop_section(body)
+
         Divider(self).pack(fill="x")
 
         footer = tk.Frame(
@@ -221,6 +252,7 @@ class SettingsDialog(tk.Toplevel):
             pady=theme.px(theme.PAD_M),
         )
         footer.pack(fill="x")
+        self._footer = footer
         RoundedButton(
             footer,
             text="保存",
@@ -238,6 +270,129 @@ class SettingsDialog(tk.Toplevel):
             command=self._on_cancel,
         ).pack(side="right", padx=(0, theme.px(theme.PAD_S)))
 
+    def _build_desktop_section(self, body: tk.Frame) -> None:
+        """桌面复习卡（需求 A）。
+
+        这几项只在 PC 版有，iOS 那边是小组件在做同一件事。放在设置里而不是
+        主窗口按钮上，是因为它属于「配一次就不动」的偏好，不该占着主界面。
+        """
+        Divider(body).pack(
+            fill="x", pady=(theme.px(theme.PAD_L), theme.px(theme.PAD_M))
+        )
+
+        tk.Label(
+            body,
+            text="桌面复习卡",
+            font=self._fonts["body_bold"],
+            foreground=theme.TEXT,
+            background=theme.SURFACE,
+            anchor="w",
+        ).pack(fill="x")
+
+        tk.Label(
+            body,
+            text="打开后桌面上常驻一张复习卡，到点自动换下一张。"
+            "在卡片上按住左键可以拖动，右键有「换一张」和「退出」。",
+            font=self._fonts["small"],
+            foreground=theme.MUTED,
+            background=theme.SURFACE,
+            anchor="w",
+            justify="left",
+            wraplength=theme.px(420),
+        ).pack(fill="x", pady=(theme.px(4), theme.px(theme.PAD_M)))
+
+        Checkbox(
+            body,
+            "在桌面上显示复习卡",
+            self._desktop_enabled,
+            self._fonts["small"],
+            background=theme.SURFACE,
+        ).pack(anchor="w")
+
+        row = tk.Frame(body, background=theme.SURFACE)
+        row.pack(fill="x", pady=(theme.px(theme.PAD_S), 0))
+
+        tk.Label(
+            row,
+            text="每轮",
+            font=self._fonts["small"],
+            foreground=theme.TEXT_SOFT,
+            background=theme.SURFACE,
+        ).pack(side="left")
+        self._slots_stepper = Stepper(
+            row,
+            value=float(self._desktop_slots.get() or 1),
+            minimum=1,
+            maximum=10,
+            font=self._fonts["body"],
+            background=theme.SURFACE,
+            parent_background=theme.SURFACE,
+            on_change=lambda value: self._desktop_slots.set(int(value)),
+        )
+        self._slots_stepper.pack(side="left", padx=(theme.px(6), theme.px(4)))
+        tk.Label(
+            row,
+            text="张",
+            font=self._fonts["small"],
+            foreground=theme.TEXT_SOFT,
+            background=theme.SURFACE,
+        ).pack(side="left")
+
+        tk.Label(
+            row,
+            text="每",
+            font=self._fonts["small"],
+            foreground=theme.TEXT_SOFT,
+            background=theme.SURFACE,
+        ).pack(side="left", padx=(theme.px(theme.PAD_M), 0))
+        self._interval_stepper = Stepper(
+            row,
+            value=float(self._desktop_interval.get() or 3.0),
+            minimum=0.25,
+            maximum=24.0,
+            font=self._fonts["body"],
+            step=0.25,
+            integer=False,
+            background=theme.SURFACE,
+            parent_background=theme.SURFACE,
+            on_change=lambda value: self._desktop_interval.set(value),
+        )
+        self._interval_stepper.pack(side="left", padx=(theme.px(6), theme.px(4)))
+        tk.Label(
+            row,
+            text="小时换一次",
+            font=self._fonts["small"],
+            foreground=theme.TEXT_SOFT,
+            background=theme.SURFACE,
+        ).pack(side="left")
+
+        Checkbox(
+            body,
+            "直接显示答案（不勾就只显示题面，点一下才展开）",
+            self._desktop_show_answer,
+            self._fonts["small"],
+            background=theme.SURFACE,
+        ).pack(anchor="w", pady=(theme.px(theme.PAD_S), 0))
+
+        Checkbox(
+            body,
+            "窗口始终置顶，不被其他窗口盖住",
+            self._desktop_on_top,
+            self._fonts["small"],
+            background=theme.SURFACE,
+        ).pack(anchor="w", pady=(theme.px(4), 0))
+
+        tk.Label(
+            body,
+            text="保存后立即生效。关掉主窗口不会关掉桌面卡，要从卡片右键退出。",
+            font=self._fonts["small"],
+            foreground=theme.MUTED,
+            background=theme.SURFACE,
+            anchor="w",
+            justify="left",
+            wraplength=theme.px(420),
+        ).pack(fill="x", pady=(theme.px(theme.PAD_S), 0))
+
     def _focus(self, name: str) -> None:
         """把光标放到某一格。窗口可能已经被关掉了，所以要防一手。"""
         entry = self._entries_by_name.get(name)
@@ -247,22 +402,55 @@ class SettingsDialog(tk.Toplevel):
         entry.select_range(0, "end")
 
     def _center_on(self, master: tk.Misc) -> None:
+        """按内容算出窗口高度，摆到主窗口中间偏上。
+
+        高度不能靠 `winfo_reqheight()`：内容在 `ScrollArea` 里，滚动区的请求
+        高度是「最小可用」（画布的 80 像素），跟里面装了多少东西无关。所以
+        这里直接量滚动区内容的请求高度，再加上底部按钮栏。
+
+        上限是屏幕可用高度的 82%：设置项一共近 700 设计像素，125% 缩放下
+        约 870 物理像素，1080p 笔记本加上标题栏会顶出屏幕。超出的部分由
+        `ScrollArea` 滚，保存按钮始终留在底部看得见的地方。
+        """
         self.update_idletasks()
-        width = self.winfo_width()
-        height = self.winfo_height()
+        content = self._scroll.inner
+        width = content.winfo_reqwidth() + theme.px(12)  # 12 给滚动条留位置
+        height = content.winfo_reqheight() + self._footer.winfo_reqheight() + theme.px(2)
+        max_height = int(self.winfo_screenheight() * 0.82)
+        height = min(height, max_height)
         x = master.winfo_rootx() + (master.winfo_width() - width) // 2
         y = master.winfo_rooty() + (master.winfo_height() - height) // 3
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        self.geometry(f"{width}x{height}+{max(0, x)}+{max(0, y)}")
 
     # -- 动作 ------------------------------------------------------------
 
     def _collect(self) -> settings_mod.Settings:
+        # 数字框允许用户手打，可能超出范围或根本不是数字。这里不弹错，
+        # 夹回合法区间就好——`validate()` 会兜住剩余问题，用户看到的
+        # 是「保存后值变了」而不是一个打了也存不进去的框。
+        try:
+            cards = int(self._cards.get())
+        except (tk.TclError, ValueError):
+            cards = limits.CARDS_PER_CHUNK_MAX
+        try:
+            slots = int(self._desktop_slots.get())
+        except (tk.TclError, ValueError):
+            slots = self._original.desktop_cards_per_slot
+        interval = self._desktop_interval.get()
+        if not isinstance(interval, float) or interval != interval:  # NaN
+            interval = self._original.desktop_interval_hours
+
         return settings_mod.Settings(
             base_url=self._base_url.get().strip(),
             model=self._model.get().strip(),
             api_key=self._api_key.get().strip(),
-            cards_per_chunk=max(1, min(12, int(self._cards.get() or 6))),
+            cards_per_chunk=max(1, min(limits.CARDS_PER_CHUNK_MAX, cards)),
             last_project=self._original.last_project,
+            desktop_enabled=bool(self._desktop_enabled.get()),
+            desktop_interval_hours=max(0.25, min(24.0, interval)),
+            desktop_cards_per_slot=max(1, min(10, slots)),
+            desktop_show_answer=bool(self._desktop_show_answer.get()),
+            desktop_always_on_top=bool(self._desktop_on_top.get()),
         )
 
     def _on_test(self) -> None:
@@ -320,7 +508,7 @@ class SettingsDialog(tk.Toplevel):
         self._close_with_fade()
 
     def _close_with_fade(self) -> None:
-        """淡出后再销毁。
+        """边下沉边淡出，然后销毁。
 
         先把 grab 放掉：淡出期间窗口还在，抓着 grab 会让底下主窗口的
         点击全被吃掉一百多毫秒，感觉像程序卡了一下。
@@ -329,4 +517,4 @@ class SettingsDialog(tk.Toplevel):
             self.grab_release()
         except Exception:  # noqa: BLE001 - 没 grab 过时会抛
             pass
-        anim.fade_out_window(self, self.destroy)
+        anim.slide_fade_out(self, self.destroy)
