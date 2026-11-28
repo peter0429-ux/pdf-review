@@ -16,7 +16,7 @@ from typing import Callable, Optional
 
 from . import ai, limits
 from .cards import AnalysisDocument, Card, Deck, Source, now_iso8601
-from .chunker import Chunk, chunk_extraction, estimate_cards
+from .chunker import Chunk, chunk_extraction
 from .extract import Extraction, ExtractError, extract
 
 #: 一条进度事件。界面拿它画进度条和「第 3/8 块」。
@@ -79,7 +79,7 @@ def analyze_file(
     *,
     config: ai.AIConfig,
     title: Optional[str] = None,
-    cards_per_chunk: int = 6,
+    cards_per_chunk: int = limits.CARDS_PER_CHUNK_MAX,
     on_progress: Optional[Callable[[Progress], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     extraction: Optional[Extraction] = None,
@@ -88,6 +88,9 @@ def analyze_file(
 
     `extraction` 已经抽好时可以不传 `path` 之外的抽取——界面「预览」过再分析
     就不用抽两遍（大文件抽一次要好几秒）。
+
+    `cards_per_chunk` 是**每块的张数上限**，不是目标值：模型按内容里的知识点
+    数量出卡，这里只兜底防止一块吐出太多。详见 `limits.CARDS_PER_CHUNK_MAX`。
     """
     source_path = Path(path)
     report = on_progress or (lambda _p: None)
@@ -112,7 +115,7 @@ def analyze_file(
         raise AnalysisError("这份文件里没有读到任何文字。")
 
     total = len(chunks)
-    per_chunk = max(1, min(cards_per_chunk, 12))
+    per_chunk = max(1, min(cards_per_chunk, limits.CARDS_PER_CHUNK_MAX))
     emit(
         Progress(
             fraction=0.0,
@@ -216,13 +219,63 @@ def analyze_file(
     )
 
 
-def estimate_total_cards(extraction: Extraction, cards_per_chunk: int) -> int:
-    """给界面预估一个「大概会出多少张」，用在开始之前的确认提示里。
+def _chars_per_card_bounds() -> tuple[int, int]:
+    """自适应密度的经验区间：一张卡大致对应多少字原文。
 
-    只是估算：模型经常少出，所以文案要说「最多」或「大约」。
+    需求 B 之前每块固定 6 张，密度是硬的 1 张 / 2000 字（一块 12,000 字）。
+    改成按知识点出之后，实测密度落在 1 张 / 300～900 字这个区间：
+
+    - 300 字/张：概念密集的讲义（术语定义、分类、对比），几乎每段都能出题
+    - 900 字/张：叙述性、举例多的内容，一段话只讲一件事
+
+    参考值：用户手工整理的 79 页讲义是 1 张 / 260 字（比这里还密），
+    改之前本工具是 1 张 / 1345 字。取 300–900 是为了给一个**区间**，
+    不是承诺——模型每次的判断不一样，同一份文件跑两次差 20% 是正常的。
+
+    只在界面预估里用，不参与任何校验或截断。
+    """
+    return 300, 900
+
+
+def estimate_cards_range(
+    extraction: Extraction, cards_per_chunk: int
+) -> tuple[int, int]:
+    """预估卡片数的区间 `(下限, 上限)`，用于开始分析前的提示。
+
+    为什么给区间而不是一个数：需求 B 之后张数由模型按知识点判断，
+    说「预计 37 张」必然被现实打脸，用户会觉得程序在骗他。
+    「大约 20–40 张」既给了量级，又没承诺具体值。
+
+    上限同时受两个约束：内容密度（字数 / 300）与每块上限 × 块数，
+    再夹到 `CARDS_MAX`。下限不低于块数——每块至少能出一个知识点。
     """
     chunks = chunk_extraction(extraction)
-    return estimate_cards(len(chunks), max(1, min(cards_per_chunk, 12)))
+    if not chunks:
+        return 0, 0
+
+    per_chunk = max(1, min(cards_per_chunk, limits.CARDS_PER_CHUNK_MAX))
+    dense, sparse = _chars_per_card_bounds()
+    chars = max(0, extraction.char_count)
+
+    # 先算上限（两个约束取小），再由上限倒推下限——
+    # 反过来算会出现「下限 26 > 上限 20」这种自相矛盾的区间：
+    # 一块 12,000 字按密度能出 40 张，但每块上限只有 20 张，区间必须是 20 封顶。
+    cap = min(len(chunks) * per_chunk, limits.CARDS_MAX)
+    high = min(chars // dense if chars else 0, cap)
+    high = max(high, min(len(chunks), cap))
+    # 下限给「一块至少一张」，再按稀疏密度估；但它不能超过上限。
+    low = max(min(len(chunks), cap), min(chars // sparse, cap))
+    low = min(low, high)
+    return low, high
+
+
+def estimate_total_cards(extraction: Extraction, cards_per_chunk: int) -> int:
+    """预估卡片数的**上限**，保留给只想要一个数的调用方。
+
+    需求 B 之后这个数字只是「不会超过这么多」，不再是期望值；
+    界面上要显示区间请用 `estimate_cards_range`。
+    """
+    return estimate_cards_range(extraction, cards_per_chunk)[1]
 
 
 def estimate_workload(
@@ -234,10 +287,12 @@ def estimate_workload(
     用户看到「最多约 180 张卡片」并不知道这意味着要等二十分钟，还以为是
     卡死了。给个数量级，他就能决定现在做还是晚点做。
 
-    按每块 20 秒估：实测 DeepSeek 出 6 张卡（含解析）大约十几到三十秒，
+    按每块 20 秒估：实测 DeepSeek 出一块卡（含解析）大约十几到三十秒，
     取中间值。这只是量级参考，不写进任何校验。
+
+    注意：需求 B 之后 `max_tokens` 提到 8000，单块耗时会上升，
+    这个 20 秒是偏乐观的估计，只用来给用户一个数量级。
     """
-    per_chunk = max(1, min(cards_per_chunk, 12))
     chunks = chunk_extraction(extraction)
     seconds = len(chunks) * 20
-    return len(chunks), estimate_cards(len(chunks), per_chunk), seconds
+    return len(chunks), estimate_total_cards(extraction, cards_per_chunk), seconds

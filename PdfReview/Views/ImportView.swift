@@ -517,7 +517,7 @@ struct ImportView: View {
                         )
                     }
                 } footer: {
-                    Text("每块会生成 \(settings.cardsPerChunk) 张卡片，共需请求 \(summary.chunkCount) 次，可能耗时几分钟。分析期间请保持 App 在前台。")
+                    Text("每块最多 \(settings.cardsPerChunk) 张卡片，共需请求 \(summary.chunkCount) 次，可能耗时几分钟。实际张数看内容里有多少知识点。分析期间请保持 App 在前台。")
                 }
             }
 

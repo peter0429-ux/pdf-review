@@ -36,6 +36,14 @@ DOC_PATH = ROOT / "docs" / "pdf-analysis-format.md"
 PC_LIMITS_PATH = ROOT / "pc" / "core" / "limits.py"
 SAMPLES_DIR = ROOT / "samples"
 
+# 需求 B（自适应卡片密度）引入的常量，分散在两端四个文件里。
+# 这些不是格式标准的一部分，但它们错开之后的表现是「同一份文件在 iPad 上
+# 出 6 张、在 PC 上出 20 张」这种没人查得出来的怪现象，所以一并核对。
+AICLIENT_PATH = ROOT / "Shared" / "Service" / "AIClient.swift"
+APP_SETTINGS_PATH = ROOT / "Shared" / "Service" / "AppSettings.swift"
+PC_AI_PATH = ROOT / "pc" / "core" / "ai.py"
+PC_SETTINGS_PATH = ROOT / "pc" / "core" / "settings.py"
+
 
 # --------------------------------------------------------------------------
 # 一个够用的 JSON Schema 校验器（draft 2020-12 的子集）
@@ -257,6 +265,112 @@ def pc_limits(src: str) -> dict[str, object]:
     return out
 
 
+def check_chunk_card_limit(
+    *,
+    swift_client: str | None,
+    swift_settings: str | None,
+    pc_limits_src: str | None,
+    pc_ai_src: str | None,
+    pc_settings_src: str | None,
+    notes: list[str],
+) -> list[str]:
+    """核对「每块卡片上限」在 iOS 与 PC 两端是同一个数。
+
+    这个常量不在 `.pdfreview.json` 里，不属于格式标准，但它决定同一份讲义
+    在两端各出多少张卡。改动它的时候最容易只改一端：模型提示词里写着
+    「最多不超过 N 张」，另一端还是老的 N，用户只会觉得「iPad 上怎么这么少」。
+
+    四来源：
+      iOS  AILimits.cardsPerChunkMax（AIClient.swift）→ 提示词与截断都用它
+      iOS  AppSettings.defaultCardsPerChunk 与 didSet 的夹取范围
+      PC   limits.CARDS_PER_CHUNK_MAX
+      PC   Settings.cards_per_chunk 默认值与 ai.analyze_chunk 的夹取
+    """
+    problems: list[str] = []
+
+    if swift_client is None:
+        return ["找不到 Shared/Service/AIClient.swift"]
+    if pc_limits_src is None:
+        return ["找不到 pc/core/limits.py"]
+
+    swift_match = re.search(
+        r"static let cardsPerChunkMax\s*=\s*(\d+)", swift_client
+    )
+    if not swift_match:
+        return [
+            "AIClient.swift 里找不到 AILimits.cardsPerChunkMax；"
+            "每块卡片上限没有单一来源，提示词和截断会各写一个数"
+        ]
+    swift_max = int(swift_match.group(1))
+
+    pc_match = re.search(r"^CARDS_PER_CHUNK_MAX\s*=\s*(\d+)\s*$", pc_limits_src, re.MULTILINE)
+    if not pc_match:
+        return [
+            "pc/core/limits.py 里找不到 CARDS_PER_CHUNK_MAX；"
+            "每块卡片上限没有单一来源"
+        ]
+    pc_max = int(pc_match.group(1))
+
+    if swift_max != pc_max:
+        problems.append(
+            f"每块卡片上限两端不一致：iOS AILimits.cardsPerChunkMax={swift_max}，"
+            f"PC CARDS_PER_CHUNK_MAX={pc_max}"
+        )
+    else:
+        notes.append(f"每块卡片上限两端一致：{swift_max} 张")
+
+    if swift_max < 1 or pc_max < 1:
+        problems.append(f"每块卡片上限必须至少 1 张，现在是 iOS {swift_max} / PC {pc_max}")
+
+    # iOS 的默认值：AppSettings 里的 `defaultCardsPerChunk` 不能超过上限。
+    if swift_settings is not None:
+        default_match = re.search(
+            r"static let defaultCardsPerChunk\s*=\s*(\d+)", swift_settings
+        )
+        if not default_match:
+            problems.append("AppSettings.swift 里找不到 defaultCardsPerChunk")
+        else:
+            default_value = int(default_match.group(1))
+            if default_value > swift_max:
+                problems.append(
+                    f"iOS 的每块卡片默认值 {default_value} 超过上限 {swift_max}"
+                )
+            else:
+                notes.append(f"iOS 每块卡片默认上限 {default_value} 张")
+
+        # didSet 里的夹取必须用同一个常量，而不是另写一个数字字面量。
+        if "min(AILimits.cardsPerChunkMax" not in swift_settings:
+            problems.append(
+                "AppSettings.swift 的 cardsPerChunk didSet 没用 AILimits.cardsPerChunkMax "
+                "做夹取；写死数字的话，改上限时这里会被忘掉"
+            )
+
+    # PC 的默认值：Settings.cards_per_chunk 的默认值不能超过上限。
+    if pc_settings_src is not None:
+        default_match = re.search(
+            r"^    cards_per_chunk: int = (\d+)", pc_settings_src, re.MULTILINE
+        )
+        if not default_match:
+            problems.append("pc/core/settings.py 里找不到 cards_per_chunk 的默认值")
+        else:
+            default_value = int(default_match.group(1))
+            if default_value > pc_max:
+                problems.append(
+                    f"PC 的每块卡片默认上限 {default_value} 超过 CARDS_PER_CHUNK_MAX={pc_max}"
+                )
+            else:
+                notes.append(f"PC 每块卡片默认上限 {default_value} 张")
+
+    # PC 的夹取也必须引用常量。
+    if pc_ai_src is not None and "limits.CARDS_PER_CHUNK_MAX" not in pc_ai_src:
+        problems.append(
+            "pc/core/ai.py 里没有引用 limits.CARDS_PER_CHUNK_MAX；"
+            "上限写死数字的话，改常量不会生效"
+        )
+
+    return problems
+
+
 def schema_constraints(schema: dict) -> dict[str, object]:
     """把 schema 里关心的数字提取成扁平字典，便于和 Swift 比对。"""
     card = schema["$defs"]["card"]
@@ -393,6 +507,27 @@ def main() -> int:
                 f"源文档上限 {source_bytes // (1024 * 1024)} MB"
                 f"（导出上限仍是 {file_bytes // (1024 * 1024)} MB，两者独立）"
             )
+
+    # ---- 3b. 每块卡片上限：两端同一个数，且不能小于 1 ----
+    # 需求 B 之后 `cardsPerChunk` 的语义从「目标张数」变成「上限护栏」。
+    # 这个数只要两端不一致，同一份讲义在 iPad 和 PC 上出的卡片数量就会
+    # 差出一大截，而两边都不会报错——所以在这里钉死。
+    problems.extend(
+        check_chunk_card_limit(
+            swift_client=None
+            if not AICLIENT_PATH.exists()
+            else read(AICLIENT_PATH),
+            swift_settings=None
+            if not APP_SETTINGS_PATH.exists()
+            else read(APP_SETTINGS_PATH),
+            pc_limits_src=read(PC_LIMITS_PATH) if PC_LIMITS_PATH.exists() else None,
+            pc_ai_src=read(PC_AI_PATH) if PC_AI_PATH.exists() else None,
+            pc_settings_src=None
+            if not PC_SETTINGS_PATH.exists()
+            else read(PC_SETTINGS_PATH),
+            notes=notes,
+        )
+    )
 
     # ---- 4. schema 的 additionalProperties:false 必须与 KnownKeys 对得上 ----
     known = swift_known_keys(swift)

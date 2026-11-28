@@ -35,6 +35,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+from . import limits
+
 APP_DIR_NAME = "PdfReviewPC"
 SETTINGS_FILE_NAME = "settings.json"
 PORTABLE_MARKER = "portable.txt"
@@ -213,10 +215,35 @@ class Settings:
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o-mini"
     api_key: str = ""
-    #: 每块请求几张卡片。iOS 侧会夹到 3...12，这里保持同样的语义。
-    cards_per_chunk: int = 6
+    #: 每块请求几张卡片的**上限**（不是目标值）。
+    #:
+    #: 需求 B 之前这里是「每块固定几张」：提示词里直接写「提炼 6 张」，模型就
+    #: 照着 6 张凑，一块 12,000 字也只出 6 张。现在改成「按知识点出」，这个数字
+    #: 只作护栏，默认给到上限 20，让内容密度决定实际张数。
+    #:
+    #: 取值范围与 `limits.CARDS_PER_CHUNK_MAX` 一致，也与 iOS 侧同源。
+    cards_per_chunk: int = 20
     #: 上一次选中的牌组目录，方便下次打开直接进去
     last_project: Optional[str] = None
+
+    # -- 桌面复习卡窗口（需求 A）--------------------------------------
+    #:
+    #: 这几个字段只在 PC 版有意义，iOS 侧没有对应项，所以不参与
+    #: `check_format_consistency.py` 的比对（那个脚本只管格式标准里的字段）。
+    #: 默认值刻意与 iOS 小组件一致：一次 1 张、3 小时换一次、只显示题面。
+    #: 用户第一次打开就能对上手机上的体验，不用重新学一遍节奏。
+
+    #: 是否启用桌面卡窗。默认关：用户没主动要的东西不该自己冒出来。
+    desktop_enabled: bool = False
+    #: 轮换间隔（小时）。与 iOS 的 `RotationCache` 同区间 0.25–24，默认 3。
+    desktop_interval_hours: float = 3.0
+    #: 一轮显示几张。iOS 小组件可配 1–10，这里同区间，默认 1。
+    desktop_cards_per_slot: int = 1
+    #: 桌面上是否直接显示答案。默认 False：只显示题面，点击展开。
+    #: 直接给答案就失去了自测的意义——眼睛扫过去就看见了，骗不了自己。
+    desktop_show_answer: bool = False
+    #: 桌面窗口是否置顶（不会被其他窗口盖住）
+    desktop_always_on_top: bool = True
 
     #: 读设置时 API Key 解密失败（文件来自别的电脑/别的账户）。
     #: 不落盘，只是让界面能提示「Key 解不开了，请重填」。
@@ -237,8 +264,14 @@ class Settings:
             problems.append("模型名不能为空")
         if not self.api_key.strip():
             problems.append("还没填 API Key")
-        if not (1 <= self.cards_per_chunk <= 12):
-            problems.append("每块卡片数要在 1 到 12 之间")
+        if not (1 <= self.cards_per_chunk <= limits.CARDS_PER_CHUNK_MAX):
+            problems.append(
+                f"每块卡片上限要在 1 到 {limits.CARDS_PER_CHUNK_MAX} 之间"
+            )
+        if not (0.25 <= self.desktop_interval_hours <= 24.0):
+            problems.append("桌面轮换间隔要在 0.25 到 24 小时之间")
+        if not (1 <= self.desktop_cards_per_slot <= 10):
+            problems.append("桌面每轮张数要在 1 到 10 之间")
         return problems
 
     @property
@@ -279,6 +312,23 @@ def load_settings(path: Optional[Path] = None) -> Settings:
     last = data.get("lastProject")
     settings.last_project = str(last) if last else None
 
+    # 桌面卡窗的字段：老版本设置文件里没有这些键，缺省就用默认值。
+    enabled = data.get("desktopEnabled")
+    if isinstance(enabled, bool):
+        settings.desktop_enabled = enabled
+    settings.desktop_interval_hours = _safe_float(
+        data.get("desktopIntervalHours"), settings.desktop_interval_hours
+    )
+    settings.desktop_cards_per_slot = _safe_int(
+        data.get("desktopCardsPerSlot"), settings.desktop_cards_per_slot
+    )
+    show_answer = data.get("desktopShowAnswer")
+    if isinstance(show_answer, bool):
+        settings.desktop_show_answer = show_answer
+    on_top = data.get("desktopAlwaysOnTop")
+    if isinstance(on_top, bool):
+        settings.desktop_always_on_top = on_top
+
     encrypted = data.get("apiKey")
     if isinstance(encrypted, str) and encrypted:
         try:
@@ -305,6 +355,11 @@ def save_settings(settings: Settings, path: Optional[Path] = None) -> None:
         "apiKey": dpapi_encrypt(settings.api_key) if settings.api_key else "",
         "cardsPerChunk": settings.cards_per_chunk,
         "lastProject": settings.last_project,
+        "desktopEnabled": settings.desktop_enabled,
+        "desktopIntervalHours": settings.desktop_interval_hours,
+        "desktopCardsPerSlot": settings.desktop_cards_per_slot,
+        "desktopShowAnswer": settings.desktop_show_answer,
+        "desktopAlwaysOnTop": settings.desktop_always_on_top,
     }
 
     tmp = target.with_suffix(".json.tmp")
@@ -323,6 +378,20 @@ def _safe_int(value: object, fallback: int) -> int:
     if isinstance(value, str):
         try:
             return int(value)
+        except ValueError:
+            return fallback
+    return fallback
+
+
+def _safe_float(value: object, fallback: float) -> float:
+    """读浮点设置。`bool` 也当无效——`True` 不是 1 小时。"""
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
         except ValueError:
             return fallback
     return fallback

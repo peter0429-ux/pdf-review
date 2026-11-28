@@ -25,7 +25,22 @@ from .chunker import Chunk
 GENERATOR = "PdfReviewPC/0.1"
 
 #: 单次请求的超时。分析一份文档可能几十次请求，一次卡住太久用户会以为死了。
-DEFAULT_TIMEOUT = 120.0
+#:
+#: 需求 B 把 `max_tokens` 提到 8000 之后，一块 12,000 字的内容真按知识点出卡
+#: （十几二十张）时，生成本身就要几十秒。120 秒对「大块 + 满输出」偏紧，
+#: 提到 180 秒：宁可让用户多等一会儿，也好过卡在超时上整块重试。
+DEFAULT_TIMEOUT = 180.0
+
+#: 单块响应的 token 上限。
+#:
+#: 需求 B 之前是 3000。一张卡的 JSON 约 200–300 token（题面 + 答案 + 可选的
+#: detail/tags），10 张就接近 3000。提示词改成「按知识点出」之后，模型会真的
+#: 出十几张——撞上限的表现是**返回半截 JSON、解析失败、整块重试、又撞**，
+#: 用户看到的是「分析失败」而不是「卡片变多了」。
+#:
+#: 8000 是经验值：一块 12,000 字的内容，20 张卡（上限）×300 token = 6000，
+#: 留一点余量给 detail 字段。再高没有意义，模型不会吐那么多。
+MAX_TOKENS = 8000
 
 #: 重试次数（首次之外）。与 iOS 一致。
 RETRY_LIMIT = 2
@@ -97,8 +112,10 @@ class AIConfig:
 # 卡片生成
 # ---------------------------------------------------------------------------
 
-#: system prompt。与 iOS 的 `AIClient` 里那份规则一致：六条约束，
+#: system prompt。与 iOS 的 `AIClient` 里那份规则一致：七条约束，
 #: 核心是「题目必须能在原文找到依据」与「答案是自足的」。
+#: 第 7 条是需求 B 加的：张数放开之后，模型会倾向于「把能出题的地方都出成题」，
+#: 结果是一堆考孤立数字的卡片，看着多、其实没价值。
 SYSTEM_PROMPT = """你是一位帮人准备考试的老师。用户会给你一段文档原文，你要把它变成复习卡片。
 
 规则：
@@ -108,6 +125,7 @@ SYSTEM_PROMPT = """你是一位帮人准备考试的老师。用户会给你一�
 4. 答案要能独立阅读。不要写「如上所述」「见第 3 节」，用户复习时看不到原文。
 5. 忽略目录、页眉页脚、页码、版权声明、参考文献列表。
 6. 只输出 JSON，不要 Markdown 代码块，不要任何解释性文字。
+7. 只考理解与应用，不考纯记忆的孤立数字；把握不大的知识点宁可不考。
 
 输出格式：
 {"cards": [{"question": "...", "answer": "...", "detail": "...", "tags": ["..."], "sourcePage": 3, "difficulty": 3, "importance": 3}]}
@@ -116,17 +134,24 @@ detail、tags、sourcePage、difficulty、importance 都是可选的，没有就
 difficulty 与 importance 取 1 到 5，3 表示普通。"""
 
 
-def build_user_prompt(chunk: Chunk, document_title: str, card_count: int) -> str:
+def build_user_prompt(chunk: Chunk, document_title: str, max_cards: int) -> str:
     """把一块文本包成 user 消息。
 
     显式告诉模型「这一块来自第几页到第几页」，让它填 sourcePage 时有个准绳。
     不说的话它会瞎猜，或者干脆不填。
+
+    这里的 `max_cards` 是**上限**，不是目标值。需求 B 之前这里写的是
+    「提炼 {card_count} 张」——模型会照着数字凑，一块 12,000 字只出 6 张，
+    密度低到用户手工整理的 1/5。改成按知识点出、末尾只留一句护栏之后，
+    张数由内容密度决定，稀疏的内容自然出得少。
     """
     return (
         f"这段内容来自《{document_title}》，{chunk.segment_span}。\n"
-        f"请从这段内容里提炼 {card_count} 张复习卡片。\n"
-        f"如果这段内容不足以出 {card_count} 张有质量的卡片，少出几张也行，"
-        f"不要为了凑数把同一个知识点拆成多张。\n\n"
+        f"请把这段内容里每一个值得单独自测的知识点做成一张卡片。\n"
+        f"- 一个知识点一张卡；同一件事的不同侧面如果必须一起才能回答，就合并成一张。\n"
+        f"- 不要为了凑数把同一个知识点拆开，也不要为了省事把两个知识点并成一张。\n"
+        f"- 这段内容有多少个知识点就出多少张。\n"
+        f"- 最多不超过 {max_cards} 张。\n\n"
         f"原文：\n{chunk.text}"
     )
 
@@ -150,12 +175,14 @@ def analyze_chunk(
 ) -> ChunkResult:
     """让模型把一块文本变成卡片。
 
+    `card_count` 是**每块上限**（护栏），不是目标张数——见 `build_user_prompt`。
+
     重试策略与 iOS 一致：首次 temperature 0.3，重试降到 0.1。
     降温的理由是「第一次拿到的东西结构不对，多半是模型太放飞」，
     同样的输入用更低温度重问，往往就规规矩矩给出 JSON 了。
     """
     config.validate()
-    count = min(12, max(1, card_count))
+    limit = min(limits.CARDS_PER_CHUNK_MAX, max(1, card_count))
 
     last_error: Optional[Exception] = None
     for attempt in range(RETRY_LIMIT + 1):
@@ -167,12 +194,16 @@ def analyze_chunk(
             raw = _post_chat(
                 config=config,
                 system=SYSTEM_PROMPT,
-                user=build_user_prompt(chunk, document_title, count),
+                user=build_user_prompt(chunk, document_title, limit),
                 temperature=temperature,
-                max_tokens=3000,
+                max_tokens=MAX_TOKENS,
                 cancel_check=cancel_check,
             )
             cards = decode_cards(raw)
+            # 模型偶尔无视「最多 N 张」，超了就截断而不是报错：
+            # 前面那些卡通常是按内容顺序出的，砍掉尾部损失最小。
+            if len(cards) > limit:
+                cards = cards[:limit]
             return ChunkResult(chunk_index=chunk.index, cards=cards, raw=raw)
         except AICancelled:
             raise

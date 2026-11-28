@@ -27,7 +27,9 @@ final class AppSettings: ObservableObject {
     static let defaultModel = "gpt-4o-mini"
     static let defaultIntervalHours: Double = 3
     static let defaultCardsPerSlot = 1
-    static let defaultCardsPerChunk = 6
+    /// 每块卡片上限的默认值。语义是上限而不是目标值：实际出几张由每段内容里
+    /// 有多少个知识点决定。与 PC 版 `Settings.cards_per_chunk = 20` 同源。
+    static let defaultCardsPerChunk = 20
 
     private let defaults = UserDefaults.standard
 
@@ -65,10 +67,11 @@ final class AppSettings: ObservableObject {
         }
     }
 
-    /// 每次 AI 请求生成几张卡片。范围 3...12，默认 6。
+    /// 每块内容最多生成几张卡片。范围 1...20，默认 20。
+    /// 这是上限护栏，不是目标张数——模型看到多少知识点就出多少张。
     @Published var cardsPerChunk: Int {
         didSet {
-            let clamped = min(12, max(3, cardsPerChunk))
+            let clamped = min(AILimits.cardsPerChunkMax, max(1, cardsPerChunk))
             if clamped != cardsPerChunk {
                 cardsPerChunk = clamped
                 return

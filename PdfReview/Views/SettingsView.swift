@@ -123,15 +123,15 @@ struct SettingsView: View {
                 }
             }
 
-            Stepper(value: $settings.cardsPerChunk, in: 3...12) {
-                LabeledContent("AI 每次生成") {
+            Stepper(value: $settings.cardsPerChunk, in: 1...AILimits.cardsPerChunkMax) {
+                LabeledContent("每块卡片上限") {
                     Text("\(settings.cardsPerChunk) 张").monospacedDigit()
                 }
             }
         } header: {
             Text("轮换节奏")
         } footer: {
-            Text("改完间隔或张数后，桌面小组件会在几分钟内自动换到新节奏。")
+            Text("改完间隔或张数后，桌面小组件会在几分钟内自动换到新节奏。\n每块卡片上限只是护栏：实际出几张由每段内容里有多少个知识点决定，内容密就出得多、内容稀疏就出得少，所以同一份文件跑两次张数会有些出入。")
         }
         .onChange(of: settings.rotationIntervalHours) { _, _ in
             try? store.refreshRotationCache()

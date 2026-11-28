@@ -8,6 +8,21 @@
 
 import Foundation
 
+// MARK: - 请求参数
+
+enum AILimits {
+    /// 一块内容最多出几张卡。这是**上限**，不是目标值：实际出几张由这段内容
+    /// 里有多少个值得自测的知识点决定。与 PC 版 `limits.CARDS_PER_CHUNK_MAX` 同源。
+    static let cardsPerChunkMax = 20
+
+    /// 单次响应的输出上限（token）。
+    ///
+    /// 一张卡连同 JSON 结构约 200–300 token，10 张就接近 3000，撞上限的表现
+    /// 是返回半截 JSON → 解析失败 → 整块重试，白烧一次配额。给到 8000 是留余量，
+    /// 不是因为预期会出 20 张那么长的卡。
+    static let maxOutputTokens = 8000
+}
+
 // MARK: - 配置
 
 struct AIRequestConfig {
@@ -133,6 +148,9 @@ actor AIClient {
     // MARK: 主流程
 
     /// 分析整份文档：逐块请求后合并成一份 `AnalysisDocument`。
+    ///
+    /// - Parameter cardsPerChunk: 每块最多出几张卡。这是上限，实际张数由每段
+    ///   内容里有多少个知识点决定。原来的实现把它当目标值，模型就会凑数。
     func analyze(
         chunks: [TextChunk],
         title: String,
@@ -147,7 +165,8 @@ actor AIClient {
 
         var collected: [AnalysisDocument.CardItem] = []
         let total = chunks.count
-        let perChunk = min(12, max(3, cardsPerChunk))
+        // `cardsPerChunk` 传进来的是上限，不是每块的目标张数。
+        let perChunk = min(AILimits.cardsPerChunkMax, max(1, cardsPerChunk))
 
         // 第一块开始前先报一次 0%，界面才不会空着等第一块回来。
         progress(
@@ -167,7 +186,7 @@ actor AIClient {
                 chunk,
                 documentTitle: title,
                 config: config,
-                cardCount: perChunk
+                maxCards: perChunk
             )
             collected.append(contentsOf: items)
 
@@ -445,25 +464,27 @@ actor AIClient {
 
     // MARK: 单块请求
 
-    /// 分析一个文本块。失败时自动重试一次（降低 max_tokens 与温度）。
+    /// 分析一个文本块。失败时自动重试一次（降低温度）。
     private func analyzeChunk(
         _ chunk: TextChunk,
         documentTitle: String,
         config: AIRequestConfig,
-        cardCount: Int
+        maxCards: Int
     ) async throws -> [AnalysisDocument.CardItem] {
 
         var lastError: Error?
 
         for attempt in 0..<2 {
             do {
-                return try await performChunkRequest(
+                let items = try await performChunkRequest(
                     chunk,
                     documentTitle: documentTitle,
                     config: config,
-                    cardCount: cardCount,
+                    maxCards: maxCards,
                     temperature: attempt == 0 ? 0.3 : 0.1
                 )
+                // 模型偶尔会超量输出，按上限截断，别把护栏交给提示词。
+                return items.count > maxCards ? Array(items.prefix(maxCards)) : items
             } catch let error as AIError {
                 lastError = error
                 // 配置类与取消类错误重试没有意义
@@ -490,7 +511,7 @@ actor AIClient {
         _ chunk: TextChunk,
         documentTitle: String,
         config: AIRequestConfig,
-        cardCount: Int,
+        maxCards: Int,
         temperature: Double
     ) async throws -> [AnalysisDocument.CardItem] {
 
@@ -508,13 +529,18 @@ actor AIClient {
         4. 忽略目录、页眉页脚、参考文献列表、封面等无学习价值的内容。
         5. 只用简体中文输出。
         6. 只输出一个 JSON 对象，不要 Markdown 代码块，不要任何解释文字。
+        7. 只考理解与应用，不考纯记忆的孤立数字；把握不大的知识点宁可不考。
         """
 
         let userPrompt = """
         文档标题：\(documentTitle)
         本片段位置：\(pageLabel)
 
-        请生成 \(cardCount) 张复习卡片，严格按以下 JSON 结构输出：
+        请把这段内容里每一个值得单独自测的知识点做成一张卡片，严格按以下 JSON 结构输出：
+        - 一个知识点一张卡；同一件事的不同侧面如果必须一起才能回答，就合并成一张。
+        - 不要为了凑数把同一个知识点拆开，也不要为了省事把两个知识点并成一张。
+        - 这段内容有多少个知识点就出多少张。
+        - 最多不超过 \(maxCards) 张。
 
         {
           "cards": [
@@ -539,7 +565,7 @@ actor AIClient {
         let body: [String: Any] = [
             "model": config.model,
             "temperature": temperature,
-            "max_tokens": 3000,
+            "max_tokens": AILimits.maxOutputTokens,
             "response_format": ["type": "json_object"],
             "messages": [
                 ["role": "system", "content": systemPrompt],
