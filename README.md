@@ -40,18 +40,24 @@ App 与桌面小组件是两个**独立进程**，各有各的沙盒。它们之
 - 显示「共享容器（小组件可读）」→ 正常；
 - 显示「App 本地（小组件读不到）」→ 没拿到 App Groups，小组件读不到你导入的内容。
 
+**CI 产出的 IPA 已内嵌这份声明**：`xcodebuild` 以 `CODE_SIGNING_ALLOWED=NO` 编完后，
+CI 再用 ad-hoc 身份给 Widget（内层）和 App（外层）分别 `codesign --entitlements`，
+把 `com.apple.security.application-groups` = `group.f19fa1bb56867697.1` 写进二进制的
+代码签名，并用 `scripts/verify_ipa.py` 直接解析签名 blob 校验。ad-hoc 包不能直接装真机；
+用你的证书 + 描述文件重签时，只要它们授权了同一个组，重签工具就能读到并保留这份声明。
+
 #### 情况 A：你有开发者账号（推荐，功能完整）
 
 在 Xcode 里两个 target 都勾上 App Groups，用同一个标识：
 
-1. 选中 `PdfReview` target → **Signing & Capabilities** → **+ Capability** → **App Groups** → 添加 `group.com.pdfreview.app`；
-2. 选中 `PdfReviewWidget` target → 同样添加 **同一个** `group.com.pdfreview.app`；
+1. 选中 `PdfReview` target → **Signing & Capabilities** → **+ Capability** → **App Groups** → 添加 `group.f19fa1bb56867697.1`；
+2. 选中 `PdfReviewWidget` target → 同样添加 **同一个** `group.f19fa1bb56867697.1`；
 3. 两个 target 的 **Team** 必须是同一个；
 4. 你的 App ID（`com.pdfreview.app`）在开发者后台要显式登记这个 App Group 标识符。
 
 约束（苹果的硬规定，不是本项目的选择）：
 - App Groups **必须绑定明确的 App ID**，**不能**用通配符（wildcard）描述文件；
-- 组名必须与代码里 `Shared/Core/AppGroup.swift` 的 `AppGroup.identifier` 一致，改一处就要改三处（另两处见 `docs/xcode-setup.md` 3.2）。
+- 组名必须与代码里 `Shared/Core/AppGroup.swift` 的 `AppGroup.identifier` 一致，改一处就要同步改四处（见下文 B-2）。
 
 #### 情况 B：你拿不到 App Groups（侧载 / 免费账号 / 通配符企业证书）
 
@@ -85,7 +91,7 @@ python scripts/generate_pbxproj.py
 
 **B-2. 用你自己的 App Group 名**
 
-如果你的签名环境**能**提供 App Groups，但组名不是 `group.com.pdfreview.app`，把这些地方统一改掉：
+如果你的签名环境**能**提供 App Groups，但组名不是 `group.f19fa1bb56867697.1`，把这些地方统一改掉：
 
 | 位置 | 内容 |
 |---|---|
@@ -201,7 +207,7 @@ python scripts/check_format_consistency.py
 
 首次运行需要：
 1. 在 **Signing & Capabilities** 里给两个 target 配同一个 Team；
-2. 给两个 target 都勾上 App Group `group.com.pdfreview.app`（否则小组件收不到数据，见上文第 2 节）；
+2. 给两个 target 都勾上 App Group `group.f19fa1bb56867697.1`（否则小组件收不到数据，见上文第 2 节）；
 3. 在 App「设置」页填入 Base URL / 模型 / API Key。
 
 详细步骤、常见报错对照（14 条）、5 分钟冒烟测试清单见 `docs/xcode-setup.md`。
@@ -232,7 +238,7 @@ python scripts/check_format_consistency.py
 | job | 做什么 |
 |---|---|
 | `static-checks` | 跑全部静态检查脚本 + 反向测试（验证检查器真的会报错） |
-| `xcode-build` | 真机 `iphoneos` Release 编译 → 打未签名 IPA → 上传 artifact |
+| `xcode-build` | 真机 `iphoneos` Release 编译 → ad-hoc 签名并内嵌 App Groups 声明 → 打 IPA → 上传 artifact |
 | `simulator-smoke` | 在模拟器里真跑一次，12 秒后看进程是否还活着（抓启动崩溃） |
 
 Windows 上没有 Xcode，编译正确性完全靠这条流水线。

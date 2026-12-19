@@ -21,7 +21,7 @@
 |---|---|---|
 | `PdfReview` | `com.pdfreview.app` | 主 App |
 | `PdfReviewWidget` | `com.pdfreview.app.widget` | 小组件扩展 |
-| App Group | `group.com.pdfreview.app` | 唯一共享容器 |
+| App Group | `group.f19fa1bb56867697.1` | 唯一共享容器（需由签名证书/描述文件授权） |
 
 `Shared/` 目录下的全部源码**同时编译进两个 target**（不是 SPM 包，直接文件引用）。
 
@@ -91,7 +91,7 @@ slotStart(n) = cache.epoch + (n - cache.manualOffset) * intervalHours * 3600
 
 ```swift
 enum AppGroup {
-    static let identifier = "group.com.pdfreview.app"
+    static let identifier = "group.f19fa1bb56867697.1"
     static var containerURL: URL          // 容器根；失败时降级到 Documents
     static var defaults: UserDefaults     // suiteName: identifier
     static var cacheFileURL: URL          // containerURL / "rotation-cache.json"

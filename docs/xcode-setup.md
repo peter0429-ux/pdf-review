@@ -186,18 +186,18 @@ Widget target 的 Build Settings 额外确认：
 **两个 target 都要加，一个都不能漏。**
 
 对 **PdfReview** target：`Signing & Capabilities` → 左上 `+ Capability` → 搜 **App Groups** → 双击添加
-→ 在 App Groups 列表里点 `+` → 输入 `group.com.pdfreview.app`。
+→ 在 App Groups 列表里点 `+` → 输入 `group.f19fa1bb56867697.1`。
 
-对 **PdfReviewWidget** target：**重复同样的操作**，添加同一个 `group.com.pdfreview.app`。
+对 **PdfReviewWidget** target：**重复同样的操作**，添加同一个 `group.f19fa1bb56867697.1`。
 
 > 只给 App 加、忘了给 Widget 加，是最常见的失败：App 能跑，小组件永远空白，
 > 因为扩展读不到共享容器（`AppGroup.containerURL` 返回 nil）。
 
 三处标识符必须完全一致，任何一处不同都会静默失败：
 
-1. App target 的 App Groups capability → `group.com.pdfreview.app`
-2. Widget target 的 App Groups capability → `group.com.pdfreview.app`
-3. `Shared/Core/AppGroup.swift` 里的 `static let identifier = "group.com.pdfreview.app"`
+1. App target 的 App Groups capability → `group.f19fa1bb56867697.1`
+2. Widget target 的 App Groups capability → `group.f19fa1bb56867697.1`
+3. `Shared/Core/AppGroup.swift` 里的 `static let identifier = "group.f19fa1bb56867697.1"`
 
 **如果你改了 Bundle ID**（比如 `com.pdfreview.app` 已被占用，换成 `com.yourname.pdfreview`），
 那么 App Group 也要改名（如 `group.com.yourname.pdfreview`），并且**必须同步改**
@@ -503,7 +503,7 @@ xcodebuild -project PdfReview.xcodeproj -scheme PdfReview \
 ```bash
 # 找到 App 的 App Group 容器
 find ~/Library/Developer/CoreSimulator/Devices -type d \
-  -name "group.com.pdfreview.app" 2>/dev/null | head -1
+  -name "group.f19fa1bb56867697.1" 2>/dev/null | head -1
 ```
 
 进去之后应该有 `rotation-cache.json`：
@@ -530,7 +530,7 @@ cat "<上一步的路径>/rotation-cache.json" | python3 -m json.tool | head -40
 # 看缓存里的间隔设置
 python3 -c "
 import json,glob
-p=glob.glob('''<CoreSimulator 路径>/group.com.pdfreview.app/rotation-cache.json''')[0]
+p=glob.glob('''<CoreSimulator 路径>/group.f19fa1bb56867697.1/rotation-cache.json''')[0]
 d=json.load(open(p))
 print('intervalHours =',d['intervalHours'])
 print('cardsPerSlot  =',d['cardsPerSlot'])

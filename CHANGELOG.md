@@ -23,6 +23,8 @@
 - **卡片记录来源**：`ReviewCard.origin`（`analysis` / `ask` / `manual`），带默认值 `"analysis"`，老库可轻量迁移。
 
 ### 变更
+- **App Group 标识改为签名证书授权的 `group.f19fa1bb56867697.1`**：`Shared/Core/AppGroup.swift`、两份 entitlements、`scripts/generate_pbxproj.py`、`scripts/check_pbxproj.py` 同步；`check_pbxproj.py` 新增「`AppGroup.identifier` 必须与 entitlements 一致」检查。
+- **CI 产出的 IPA 内嵌 App Groups 声明**：此前 `CODE_SIGNING_ALLOWED=NO` 产出的包没有任何代码签名，工程里的 entitlements 文件进不了二进制，重签工具读不到 application-groups，签出来自然不带。现在 `xcodebuild` 之后先用 ad-hoc 身份给内层 `.appex`、外层 `.app` 分别 `codesign --entitlements`，再打包（产物改名 `PdfReview-adhoc-ipa` / `PdfReview-adhoc.ipa`），并在 CI 里用 `scripts/verify_ipa.py` 校验。`verify_ipa.py` 新增解析 `LC_CODE_SIGNATURE → SuperBlob → CSSLOT_ENTITLEMENTS`，确认 App 与 Widget 两份二进制都带正确的组。
 - `AIClient.analyze` 的进度回调从 `(Double) -> Void` 换成 `(AnalysisProgress) -> Void`（上一版已做，这里补记）。
 - **内置示例内容换成无版权归属的自制牌组**。原先随包的 93 张卡片来自一份第三方讲义 PDF，在开源前被移除（连同 git 历史里的旧路径一起清理）。现在的内置内容是 24 张「iOS 内存管理」卡片，由项目自己编写。
 - 内置资源改名，避免与运行时缓存混淆：

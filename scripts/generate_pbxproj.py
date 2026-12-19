@@ -32,7 +32,7 @@ WIDGET_TARGET = "PdfReviewWidget"
 
 APP_BUNDLE_ID = "com.pdfreview.app"
 WIDGET_BUNDLE_ID = "com.pdfreview.app.widget"
-APP_GROUP = "group.com.pdfreview.app"
+APP_GROUP = "group.f19fa1bb56867697.1"
 
 DEPLOYMENT_TARGET = "17.0"
 SWIFT_VERSION = "5.0"

@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""核验 CI 产出的 IPA：架构、Info.plist、两个种子资源、以及种子内容本身。
+"""核验 CI 产出的 IPA：架构、代码签名里的 App Groups 声明、Info.plist、两个种子资源、以及种子内容本身。
 
 为什么要有这一步：CI 的 xcode-build 只能证明「编译通过、IPA 打出来了」，
 不能证明包里的东西对。种子资源要是不小心没进 Resources phase，App 装上
 后小组件还是空的，而 CI 依然全绿。
+
+App Groups 同理：entitlements 只有经 codesign 才会写进二进制；如果包里
+只是「工程里有 entitlements 文件」而二进制没签进去，重签工具读不到，
+签出来的 App 就不带 application-groups，小组件永远拿不到共享容器。
 """
 
 from __future__ import annotations
@@ -16,6 +20,97 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# Mach-O / 代码签名格式常量（Apple 公开格式）
+LC_CODE_SIGNATURE = 0x1D
+CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
+CSMAGIC_EMBEDDED_ENTITLEMENTS = 0xFADE7171
+CSSLOT_ENTITLEMENTS = 5
+APP_GROUPS_KEY = "com.apple.security.application-groups"
+
+
+def _entitlements_from_signature(blob: bytes) -> dict | None:
+    """解析 SuperBlob，取出 CSSLOT_ENTITLEMENTS 里的 XML plist。"""
+    if len(blob) < 12:
+        return None
+    magic, _length, count = struct.unpack(">III", blob[:12])
+    if magic != CSMAGIC_EMBEDDED_SIGNATURE:
+        return None
+    for i in range(count):
+        slot_type, slot_offset = struct.unpack(">II", blob[12 + i * 8 : 20 + i * 8])
+        if slot_type != CSSLOT_ENTITLEMENTS:
+            continue
+        bmagic, blength = struct.unpack(">II", blob[slot_offset : slot_offset + 8])
+        if bmagic != CSMAGIC_EMBEDDED_ENTITLEMENTS:
+            return None
+        return plistlib.loads(blob[slot_offset + 8 : slot_offset + blength])
+    return None
+
+
+def read_entitlements(binary: Path) -> dict | None:
+    """从 Mach-O 64 位小端二进制的代码签名里解出 entitlements。
+
+    路径：load command LC_CODE_SIGNATURE → CS_SuperBlob（大端）→
+    slot 5（CSSLOT_ENTITLEMENTS）→ CS_GenericBlob（大端）→ XML plist。
+    没有签名或没有该 slot 时返回 None。
+    """
+    data = binary.read_bytes()
+    if len(data) < 32 or struct.unpack("<I", data[:4])[0] != 0xFEEDFACF:
+        return None
+    ncmds = struct.unpack("<I", data[16:20])[0]
+    offset = 32  # mach_header_64 固定 32 字节
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack("<II", data[offset : offset + 8])
+        if cmd == LC_CODE_SIGNATURE:
+            dataoff, datasize = struct.unpack("<II", data[offset + 8 : offset + 16])
+            return _entitlements_from_signature(data[dataoff : dataoff + datasize])
+        offset += cmdsize
+    return None
+
+
+def check_entitlements(app: Path) -> list[str]:
+    """确认 App 与 Widget 的二进制里真的内嵌了与工程一致的 App Groups 声明。"""
+    problems: list[str] = []
+    print()
+    print("=== 代码签名与 App Groups ===")
+    targets = [
+        ("App", app, "PdfReview", "PdfReview/Resources/PdfReview.entitlements"),
+        (
+            "Widget",
+            app / "PlugIns" / "PdfReviewWidget.appex",
+            "PdfReviewWidget",
+            "PdfReviewWidget/Resources/PdfReviewWidget.entitlements",
+        ),
+    ]
+    for label, bundle, executable, ent_rel in targets:
+        binary = bundle / executable
+        if not binary.exists():
+            problems.append(f"{label} 的可执行文件不存在：{executable}")
+            continue
+        ent = read_entitlements(binary)
+        if ent is None:
+            problems.append(
+                f"{label} 二进制里没有内嵌 entitlements（包没签进去 App Groups）"
+            )
+            continue
+        groups = ent.get(APP_GROUPS_KEY, [])
+        expected = plistlib.loads((ROOT / ent_rel).read_bytes()).get(APP_GROUPS_KEY, [])
+        print(f"  {label:<7}entitlements 键: {', '.join(sorted(ent.keys())) or '（空）'}")
+        print(f"  {label:<7}application-groups: {groups}")
+        if not expected:
+            problems.append(f"{ent_rel} 里没有配置任何 {APP_GROUPS_KEY}")
+        if not groups:
+            problems.append(f"{label} 的 entitlements 里没有 {APP_GROUPS_KEY}")
+        for group in expected:
+            if group not in groups:
+                problems.append(
+                    f"{label} 的 entitlements 缺组 {group}（包内只有 {groups}）"
+                )
+        if (bundle / "_CodeSignature" / "CodeResources").exists():
+            print(f"  {label:<7}CodeResources: 存在（已签名）")
+        else:
+            problems.append(f"{label} 缺 _CodeSignature/CodeResources（包没被签名）")
+    return problems
 
 
 def check_binary(app: Path) -> list[str]:
@@ -163,6 +258,7 @@ def main() -> int:
 
     problems: list[str] = []
     problems += check_binary(app)
+    problems += check_entitlements(app)
     problems += check_app_plist(app)
     problems += check_seeds(app)
 
@@ -173,7 +269,8 @@ def main() -> int:
         for i, p in enumerate(problems, 1):
             print(f"  {i}. {p}")
         return 1
-    print("核验通过：架构正确、Info.plist 完整、两个种子资源都在且内容自洽。")
+    print("核验通过：架构正确、App 与 Widget 二进制内嵌了正确的 App Groups 声明、"
+          "Info.plist 完整、两个种子资源都在且内容自洽。")
     return 0
 
 

@@ -26,8 +26,9 @@ import Foundation
 
 enum AppGroup {
 
-    /// App Group 标识符。若在 Xcode 中改了 Bundle ID，这里必须同步改。
-    static let identifier = "group.com.pdfreview.app"
+    /// App Group 标识符，与签名证书/描述文件授权的组一致。改它时必须同步改
+    /// 两份 entitlements、`scripts/generate_pbxproj.py` 与 `scripts/check_pbxproj.py`。
+    static let identifier = "group.f19fa1bb56867697.1"
 
     // MARK: - 侧载断路器
 

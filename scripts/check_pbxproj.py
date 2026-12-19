@@ -36,7 +36,7 @@ APP_TARGET = "PdfReview"
 WIDGET_TARGET = "PdfReviewWidget"
 APP_BUNDLE_ID = "com.pdfreview.app"
 WIDGET_BUNDLE_ID = "com.pdfreview.app.widget"
-APP_GROUP = "group.com.pdfreview.app"
+APP_GROUP = "group.f19fa1bb56867697.1"
 
 
 # --------------------------------------------------------------------------
@@ -467,6 +467,26 @@ def main() -> int:
             problems.append(f"{label} 的 entitlements 里没有 {APP_GROUP}")
         else:
             notes.append(f"{label} entitlements 含 {APP_GROUP}")
+
+    # ---- 8b. Swift 侧的 AppGroup.identifier 必须与 entitlements 一致 ----
+    # 四处（两份 entitlements、生成脚本的 APP_GROUP、AppGroup.swift）只要有一处
+    # 没改，签出来就会静默读不到共享容器，所以在这里钉死。
+    swift_path = ROOT / "Shared" / "Core" / "AppGroup.swift"
+    if not swift_path.exists():
+        problems.append("找不到 Shared/Core/AppGroup.swift")
+    else:
+        m = re.search(
+            r'static let identifier\s*=\s*"([^"]+)"',
+            swift_path.read_text(encoding="utf-8"),
+        )
+        if m is None:
+            problems.append("Shared/Core/AppGroup.swift 里找不到 static let identifier")
+        elif m.group(1) != APP_GROUP:
+            problems.append(
+                f"AppGroup.identifier 是 {m.group(1)}，与 APP_GROUP（{APP_GROUP}）不一致"
+            )
+        else:
+            notes.append(f"AppGroup.identifier 与 entitlements 一致：{APP_GROUP}")
 
     # ---- 9. 把 group 树还原成真实路径，验证每个资源/源码文件确实在磁盘上 ----
     #

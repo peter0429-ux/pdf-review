@@ -84,23 +84,41 @@ jobs:
             2>&1 | tee build.log
         # 不加 xcpretty：runner 上不一定有，且它会吞掉原始错误行
 
-      - name: 打包未签名 IPA
-        # CI 没有开发者证书，产出未签名 IPA；
-        # Windows 上用 Sideloadly / AltStore + 个人 Apple ID 签名后安装。
+      - name: ad-hoc 签名并打包 IPA（内嵌 App Groups）
+        # CI 没有开发者证书，用 ad-hoc 身份（--sign -）给 App 与 Widget 签名，
+        # 把工程里的 entitlements 写进二进制的代码签名；
+        # Windows 上用 Sideloadly / AltStore / 企业证书重签后安装。
         #
-        # 注意：未签名包里没有任何 entitlements——App Groups 之类的能力
-        # 是 Sideloadly 重签时按它自己的 profile 注入的。所以在这里出
-        # 「无 App Groups 变体」是白费功夫，两份包会几乎一致。
+        # 为什么必须先签：entitlements 只有经 codesign 才会落进 Mach-O 的
+        # LC_CODE_SIGNATURE（CSSLOT_ENTITLEMENTS）。完全不签名的二进制里
+        # 没有任何地方能声明 App Groups，重签工具读不到 application-groups，
+        # 签出来就不带，小组件读不到共享容器（报「App 本地（小组件读不到）」）。
+        # ad-hoc 签名不是最终可安装的签名：真机安装仍要用你自己的证书 +
+        # 描述文件重签，且描述文件必须授权同一个 App Group。
         run: |
+          set -euo pipefail
           # 动态定位 .app，不硬编码 SYMROOT 的目录层级
           APP=$(find build -type d -name "PdfReview.app" | head -1)
           test -n "$APP" || { echo "::error::build 下找不到 PdfReview.app"; find build -maxdepth 4 -type d | head -30; exit 1; }
+          WIDGET_APPEX="$APP/PlugIns/PdfReviewWidget.appex"
+          test -d "$WIDGET_APPEX" || { echo "::error::找不到内嵌的小组件 $WIDGET_APPEX"; exit 1; }
           echo "找到产物: $APP"
+          # 先签内层 .appex 再签外层 .app；反过来外层签名会被内层改动弄失效
+          codesign --force --sign - --timestamp=none \
+            --entitlements PdfReviewWidget/Resources/PdfReviewWidget.entitlements \
+            "$WIDGET_APPEX"
+          codesign --force --sign - --timestamp=none \
+            --entitlements PdfReview/Resources/PdfReview.entitlements \
+            "$APP"
+          codesign --verify --strict "$APP"
+          codesign -d --entitlements :- "$APP"
           mkdir Payload
           cp -R "$APP" Payload/
+          # 从二进制里直接解析 LC_CODE_SIGNATURE 比对 App Groups（不依赖 codesign）
+          python scripts/verify_ipa.py Payload
           # .app 里已内嵌 Widget 的 .appex（Embed Foundation Extensions 阶段完成）
-          zip -q -r PdfReview-unsigned.ipa Payload
-          ls -lh PdfReview-unsigned.ipa
+          zip -q -r PdfReview-adhoc.ipa Payload
+          ls -lh PdfReview-adhoc.ipa
 
       - name: 打包「无小组件」诊断版 IPA
         # 用途：定位真机「一点就闪退」是不是内嵌 .appex 导致的。
@@ -202,12 +220,12 @@ jobs:
           path: build.log
           retention-days: 7
 
-      - name: 上传未签名 IPA
+      - name: 上传 ad-hoc 签名 IPA
         if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: PdfReview-unsigned-ipa
-          path: PdfReview-unsigned.ipa
+          name: PdfReview-adhoc-ipa
+          path: PdfReview-adhoc.ipa
           retention-days: 30
 
   # ------------------------------------------------------------------
